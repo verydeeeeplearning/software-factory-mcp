@@ -16,13 +16,13 @@ from pydantic import ValidationError
 from opsctl import __version__
 from opsctl import config as configuration
 from opsctl.errors import FactoryError
-from opsctl.evidence import Artifacts, SECRET_PATTERNS
+from opsctl.evidence import Artifacts, SECRET_PATTERNS, redact
 from opsctl.ipc import EngineLock, IPCServer
 from opsctl.models import INPUTS, PlanResult, Settings, TERMINAL
 from opsctl.github import GitHub
 from opsctl.policy import authorize, delegated, validate_plan
 from opsctl.state import Store
-from opsctl import publication, supervisor, workspace, worker
+from opsctl import publication, recovery, supervisor, workspace, worker
 
 log = logging.getLogger(__name__)
 
@@ -114,6 +114,7 @@ class Engine:
             "quota_status": "unknown", "production_deployment_enabled": False,
             "dispatch_paused": self.store.dispatch_paused(),
             "platform_isolation_verified": False,
+            "backup": self.backup_health(), "restoration": self.store.runtime("restoration"),
             "blockers": (["macOS isolation and deployment gates require final acceptance"] if self.config.development
                          else ["Platform acceptance record is required before production use"]),
             "next_action": "Review project registration and final platform acceptance",
@@ -468,7 +469,7 @@ class Engine:
                     "base_sha": job["payload"]["base_sha"], "result_sha": result_sha,
                     "changed_paths": paths, "tests": tests, "secret_scan": scan,
                     "review": {"status": "not_run"}, "ci": {"status": "not_run"},
-                    "known_limits": result.known_limits, "development": self.config.development}
+                    "known_limits": [redact(limit) for limit in result.known_limits], "development": self.config.development}
         ref = self.artifacts.write(job["job_id"], "evidence", evidence, job["run_id"])
         self.store.task_done(job["task"]["task_id"], job["job_id"], job["generation"], {**evidence, "artifact_ref": ref}, {
             "checkpoint_sha": result_sha, "checkpoint_repository": str(worktree), "evidence_ref": ref})
@@ -539,6 +540,62 @@ class Engine:
             except FactoryError:
                 pass  # Failed/revoked observations never create an approval.
 
+    def backup_health(self):
+        state = self.store.runtime("backup") or {}
+        last = state.get("last_success", {})
+        return {"enabled": self.config.backup_dir is not None,
+            "status": state.get("status", "NEVER_RUN" if self.config.backup_dir else "DISABLED"),
+            "interval_seconds": 3600, "retention_days": 7,
+            "snapshot_started_at": last.get("snapshot_started_at"),
+            "completed_at": last.get("completed_at"), "error_code": state.get("error_code"),
+            "uncheckpointed_progress_included": False}
+
+    def backup_due(self):
+        if self.config.backup_dir is None:
+            return
+        now = time.time()
+        state = self.store.runtime("backup") or {}
+        policy_digest = configuration.digest({"directory": str(self.config.backup_dir), "key_file": str(self.config.backup_key_file)})
+        last = state.get("last_success", {})
+        age = now - last.get("snapshot_started_at", 0)
+        if last.get("policy_digest") == policy_digest and 0 <= age < 3600:
+            return
+        if state.get("policy_digest") == policy_digest:
+            if 0 <= now - state.get("last_attempt", 0) < 60:
+                return
+        state = {**state, "status": "RUNNING", "last_attempt": now, "policy_digest": policy_digest}
+        self.store.set_runtime("backup", state)
+        try:
+            recovery.backup_key(self.config.backup_key_file)  # Scheduler never invents a missing recovery key.
+            directory = self.config.backup_dir
+            if directory.is_symlink() or directory.resolve() != directory.absolute():
+                raise FactoryError("NOT_AUTHORIZED", "Backup directory cannot be redirected")
+            report = recovery.create_backup(self.store, self.config.state_dir,
+                directory / ("factory-" + uuid4().hex + ".sfmcp"), self.config.backup_key_file)
+            report["policy_digest"] = policy_digest
+            archives = state.get("archives", []) + [report]
+            state = {**state, "status": "BACKED_UP", "last_success": report, "archives": archives, "error_code": None}
+            self.store.set_runtime("backup", state)  # Record ownership before attempting retention.
+            kept, removed = recovery.prune_backups(directory, archives, time.time())
+            self.store.set_runtime("backup", {**state, "archives": kept, "removed_archives": removed})
+        except Exception as exc:
+            code = exc.code if isinstance(exc, FactoryError) else "BACKUP_FAILED"
+            self.store.set_runtime("backup", {**state, "status": "FAILED", "error_code": code})
+            log.warning("Scheduled backup failed: %s", code)
+
+    async def services(self):
+        async def backups():
+            while not self.stop.is_set():
+                await asyncio.to_thread(self.backup_due)
+                await asyncio.to_thread(self.stop.wait, 60)
+        backup_task = asyncio.create_task(backups()) if self.config.backup_dir else None
+        try:
+            await self.loop()
+        finally:
+            self.stop.set()
+            if backup_task:
+                await backup_task
+
     async def loop(self):
         if os.name != "nt" and threading.current_thread() is threading.main_thread():
             loop = asyncio.get_running_loop()
@@ -602,6 +659,6 @@ class Engine:
             ipc = IPCServer(self.config, self.handle)
             try:
                 ipc.start()
-                asyncio.run(self.loop())
+                asyncio.run(self.services())
             finally:
                 ipc.close()

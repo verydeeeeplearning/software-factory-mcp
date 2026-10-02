@@ -143,6 +143,13 @@ class Settings(StrictModel):
     allowed_peer_uids: list[int] = Field(default_factory=list)
     poll_seconds: float = Field(default=1, ge=0.05, le=60)
     backup_dir: Path | None = None
+    backup_key_file: Path | None = None
+
+    @model_validator(mode="after")
+    def backup_registration(self):
+        if (self.backup_dir is None) != (self.backup_key_file is None):
+            raise ValueError("Backup directory and key file must be registered together")
+        return self
 
 
 class ClientSettings(StrictModel):

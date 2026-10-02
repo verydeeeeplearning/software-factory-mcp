@@ -427,13 +427,21 @@ class Store:
             return [row_data(x) for x in db.execute("SELECT * FROM jobs WHERE status IN ('RUNNING','VERIFYING','CANCEL_REQUESTED')")]
 
     def pause_dispatch(self, paused: bool) -> None:
+        self.set_runtime("dispatch_paused", paused)
+
+    def runtime(self, key: str):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT value_json FROM runtime_control WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def set_runtime(self, key: str, value) -> None:
         with self.transaction() as db:
-            db.execute("UPDATE runtime_control SET value_json=?,updated_at=? WHERE key='dispatch_paused'",
-                       (encode(paused), time.time()))
+            db.execute("INSERT INTO runtime_control VALUES(?,?,?) ON CONFLICT(key) DO UPDATE "
+                       "SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                       (key, encode(value), time.time()))
 
     def dispatch_paused(self) -> bool:
-        with closing(self.connect()) as db:
-            return json.loads(db.execute("SELECT value_json FROM runtime_control WHERE key='dispatch_paused'").fetchone()[0])
+        return self.runtime("dispatch_paused")
 
     def fence(self, job_id: str, generation: int) -> None:
         with self.transaction() as db:

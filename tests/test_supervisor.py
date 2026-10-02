@@ -14,6 +14,7 @@ from opsctl.errors import FactoryError
 from opsctl.state import Store
 from opsctl.ipc import call
 from opsctl.models import Command
+from opsctl.recovery import backup_key, checksum
 from support import fixture, plan_result, save_config
 
 
@@ -26,6 +27,10 @@ class SupervisorTests(unittest.TestCase):
             verification = f"from pathlib import Path;import time;Path({str(verification_count)!r}).open('a').write('check\\n');time.sleep(3);from example import add;assert add(2,3)==5"
             project.test_commands = [Command(id="check", argv=[sys.executable, "-c", verification], timeout_seconds=10)]
             settings_file = save_config(root, project)
+            archive_dir, key = root / "archives", root / "private.key"
+            backup_key(key, create=True)
+            settings_file.write_text(settings_file.read_text() + "backup_dir: " + json.dumps(str(archive_dir))
+                + "\nbackup_key_file: " + json.dumps(str(key)) + "\n", encoding="utf-8")
             cfg = config.settings(settings_file)
             store = Store(cfg.state_dir / "state.db")
             store.register(project)
@@ -85,6 +90,9 @@ Engine(config.settings(Path(SETTINGS))).run()
                 self.assertEqual(before["runs"][0]["run_id"], after["runs"][0]["run_id"])
                 self.assertEqual(2, after["attempts"])
                 self.assertGreater(after["generation"], before["generation"])
+                self.assertEqual("BACKED_UP", call(cfg, "factory_doctor", {})["backup"]["status"])
+                saved = store.runtime("backup")["last_success"]
+                self.assertEqual(saved["sha256"], checksum(Path(saved["path"])))
                 call(cfg, "operator_stop", {})
                 second.wait(timeout=5)
                 self.assertEqual(0, second.returncode)

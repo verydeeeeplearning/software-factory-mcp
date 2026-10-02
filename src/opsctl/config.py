@@ -37,6 +37,9 @@ def settings(path: Path) -> Settings:
         result.socket_path = (base / result.socket_path).resolve()
     if result.backup_dir:
         result.backup_dir = (base / result.backup_dir).resolve()
+        result.backup_key_file = (base / result.backup_key_file).resolve()
+        if result.backup_key_file.is_relative_to(result.backup_dir):
+            raise FactoryError("INVALID_INPUT", "Keep the backup key outside the archive directory")
     return result
 
 

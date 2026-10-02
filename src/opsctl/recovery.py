@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import tarfile
 import tempfile
+import time
 from contextlib import closing
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
@@ -28,10 +29,11 @@ def backup_key(path: Path, *, create: bool = False) -> bytes:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(os.urandom(32))
-    key = path.read_bytes()
-    if len(key) != 32:
+    if path.stat().st_size != 32:
         raise FactoryError("INVALID_INPUT", "Backup key must contain 32 bytes")
-    return key
+    if os.name != "nt" and (path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o077):
+        raise FactoryError("NOT_AUTHORIZED", "Backup key must be private to the engine user")
+    return path.read_bytes()
 
 
 def encrypt(source: Path, destination: Path, key: bytes) -> None:
@@ -39,7 +41,7 @@ def encrypt(source: Path, destination: Path, key: bytes) -> None:
     header = MAGIC + nonce
     cipher = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
     cipher.authenticate_additional_data(header)
-    with source.open("rb") as src, destination.open("xb") as dst:
+    with source.open("rb") as src, os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as dst:
         dst.write(header)
         while chunk := src.read(1_048_576):
             dst.write(cipher.update(chunk))
@@ -87,18 +89,25 @@ def checksum(path: Path) -> str:
 def create_backup(store: Store, state_dir: Path, destination: Path, key_file: Path) -> dict:
     if destination.exists():
         raise FactoryError("BACKUP_EXISTS", "Backup destination already exists")
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if key_file.resolve().is_relative_to(destination.parent.resolve()):
+        raise FactoryError("NOT_AUTHORIZED", "Keep the backup key outside the archive directory")
     key = backup_key(key_file, create=True)
     with tempfile.TemporaryDirectory(prefix="backup-", dir=state_dir) as temporary:
         staging = Path(temporary)
         db_file = staging / "state.db"
+        snapshot_started_at = time.time()
         store.backup(db_file)
+        snapshot_completed_at = time.time()
         snapshot = Store(db_file)
         with closing(snapshot.connect()) as db:
             artifacts = [row_data(r) for r in db.execute("SELECT * FROM artifacts")]
             jobs = [row_data(r) for r in db.execute("SELECT * FROM jobs")]
+            incomplete = [dict(r) for r in db.execute("SELECT run_id,job_id,task_id,started_at FROM runs WHERE ended_at IS NULL")]
         manifest = {"schema_version": 1, "files": {"state.db": checksum(db_file)},
-                    "commits": {}, "original_state_dir": str(state_dir.resolve())}
+                    "commits": {}, "original_state_dir": str(state_dir.resolve()),
+                    "snapshot_started_at": snapshot_started_at, "snapshot_completed_at": snapshot_completed_at,
+                    "incomplete_runs": incomplete, "uncheckpointed_progress_included": False}
         archive = staging / "contents.tar"
         with tarfile.open(archive, "w") as tar:
             tar.add(db_file, arcname="state.db", recursive=False)
@@ -117,6 +126,8 @@ def create_backup(store: Store, state_dir: Path, destination: Path, key_file: Pa
                     repo_path = Path(repo)
                     if not SHA.fullmatch(sha) or not repo_path.resolve().is_relative_to((state_dir / "workspaces").resolve()):
                         raise FactoryError("INVALID_BACKUP", "Checkpoint is outside engine storage")
+                    if git(repo_path, "rev-parse", "HEAD") != sha:
+                        raise FactoryError("EVIDENCE_MISMATCH", "Checkpoint HEAD differs from the snapshot")
                     bundle = staging / (job["job_id"] + ".bundle")
                     git(repo_path, "bundle", "create", str(bundle), "HEAD")
                     name = "commits/" + bundle.name
@@ -129,12 +140,32 @@ def create_backup(store: Store, state_dir: Path, destination: Path, key_file: Pa
         pending = destination.with_name(destination.name + ".pending-" + uuid4().hex)
         try:
             encrypt(archive, pending, key)
-            pending.replace(destination)
+            os.link(pending, destination)  # Atomically publish without overwriting another backup.
         finally:
             if pending.exists():
                 pending.unlink()
     return {"status": "BACKED_UP", "path": str(destination), "sha256": checksum(destination),
-            "artifacts": len(artifacts), "commits": len(manifest["commits"]), "encrypted": True}
+            "artifacts": len(artifacts), "commits": len(manifest["commits"]), "encrypted": True,
+            "snapshot_started_at": snapshot_started_at, "snapshot_completed_at": snapshot_completed_at,
+            "completed_at": time.time(), "incomplete_runs": len(incomplete), "uncheckpointed_progress_included": False}
+
+
+def prune_backups(directory: Path, archives: list[dict], now: float) -> tuple[list[dict], list[str]]:
+    """Only remove recorded, unchanged archives older than seven days, retaining the newest one."""
+    if directory.is_symlink() or directory.resolve() != directory.absolute():
+        raise FactoryError("NOT_AUTHORIZED", "Backup directory cannot be redirected")
+    latest = max((item["snapshot_started_at"] for item in archives), default=0)
+    kept, removed = [], []
+    for item in archives:
+        path = Path(item["path"])
+        if (item["snapshot_started_at"] >= now - 7 * 86400 or item["snapshot_started_at"] == latest
+                or path.parent != directory or not re.fullmatch(r"factory-[0-9a-f]{32}\.sfmcp", path.name)
+                or not path.is_file() or path.is_symlink() or checksum(path) != item["sha256"]):
+            kept.append(item)
+            continue
+        path.unlink()
+        removed.append(path.name)
+    return kept, removed
 
 
 def restore_backup(source: Path, destination: Path, key_file: Path) -> dict:
@@ -191,9 +222,18 @@ def restore_backup(source: Path, destination: Path, key_file: Path) -> dict:
                 result["checkpoint_repository"] = str(destination / "workspaces" / private.name / "repo")
                 db.execute("UPDATE jobs SET result_json=? WHERE job_id=?", (json.dumps(result), job_id))
             db.execute("UPDATE jobs SET status='BLOCKED',version=version+1 WHERE status IN ('RUNNING','VERIFYING','CANCEL_REQUESTED')")
+            restore_record = {"status": "RECONCILIATION_REQUIRED", "restored_at": time.time(),
+                "possible_loss_after": manifest.get("snapshot_started_at"),
+                "snapshot_completed_at": manifest.get("snapshot_completed_at"),
+                "incomplete_runs": manifest.get("incomplete_runs", []), "uncheckpointed_progress_included": False}
+            for key, value in (("dispatch_paused", True), ("restoration", restore_record)):
+                db.execute("INSERT INTO runtime_control VALUES(?,?,?) ON CONFLICT(key) DO UPDATE "
+                           "SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                           (key, json.dumps(value), time.time()))
             db.commit()
         if destination.exists():
             destination.rmdir()  # It was verified empty; never overwrite another installation.
         restored.replace(destination)
-    return {"status": "RESTORED", "state_dir": str(destination), "next_action":
-            "Reconnect projects and credentials, inspect loss window, and reconcile before resuming"}
+    return {"status": "RESTORED", "state_dir": str(destination), "dispatch_paused": True,
+            "recovery": restore_record, "next_action":
+            "Reconnect projects and credentials, compare remote results and loss window, then explicitly unpause"}

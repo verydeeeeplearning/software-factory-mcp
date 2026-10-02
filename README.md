@@ -58,7 +58,9 @@ uv run opsctl backup .factory/backups/snapshot.sfmcp --key-file .factory/private
 uv run opsctl restore .factory/backups/snapshot.sfmcp .factory/restored-state --key-file .factory/private/backup.key
 ```
 
-Keep the backup key separately from the encrypted archive. Existing state is never overwritten by restore. Reconnect credentials and projects, inspect the loss window, and reconcile before resuming. Credentials and the IPC key are not included in the backup set.
+Keep the backup key outside the archive directory. Existing state is never overwritten by restore. Restore persistently pauses dispatch and reports the snapshot/loss window and incomplete Runs. Reconnect credentials and projects, compare remote results, then explicitly unpause. Credentials and the IPC key are not included in the backup set.
+
+After creating and separately safeguarding the key, register both `backup_dir` and `backup_key_file` in the engine settings. The engine then takes hourly encrypted snapshots in the background, retains its unchanged recorded archives for seven days, and exposes backup health through doctor. Failed snapshots never trigger retention. See [backup and restore operations](docs/runbooks/backup-and-restore.md).
 
 ## Permission profiles
 
@@ -72,7 +74,7 @@ See [approval and publication operations](docs/runbooks/approval-and-publication
 
 ## Verification
 
-The latest suite ran 40 checks: 39 passed and one Unix-only shutdown test was skipped on Windows. It kills the actual native observer/engine process, reconnects the same supervised Run, and verifies counters remain one. It also injects lost push/PR responses and cancellation to verify read-only recovery without reposting. Remote state and model output in these fixtures are explicit test doubles; live coding/PR acceptance remains unverified.
+The latest suite ran 46 checks: 45 passed and one Unix-only shutdown test was skipped on Windows. It kills the actual native observer/engine process, reconnects the original coding/verifier Run, and executes a distinct final verification stage. It also covers later-task regressions, checkout mutation, lost remote responses, backup scheduling/retention and paused restore. Remote state and model output in these fixtures are explicit test doubles; live coding/PR acceptance remains unverified.
 
 Coding and verification use per-stage controller supervisors with persistent results. [Supervisor and restart operations](docs/runbooks/supervision-and-restart.md) describe receipt validation, lease fencing, and unconfirmed-resource blockers.
 

@@ -209,7 +209,7 @@ class CoreTests(unittest.TestCase):
 
         async def coding(profile, worktree, *args, **kwargs):
             (worktree / "example.py").write_text("def add(a,b):\n    return a+b\n")
-            return worker.ImplementationResult(completed=True, summary="Fixed", known_limits=[]), {"exit_code": 0}
+            return worker.ImplementationResult(completed=True, summary="Fixed", known_limits=["Auth debug: ghp_" + "X" * 24]), {"exit_code": 0}
 
         change = engine.store.change
         injected = []
@@ -234,6 +234,8 @@ class CoreTests(unittest.TestCase):
         evidence = final["result"]["final_verification"]
         self.assertEqual(final["result"]["checkpoint_sha"], evidence["result_sha"])
         self.assertTrue(all(t["result_sha"] == evidence["result_sha"] for t in evidence["tests"]))
+        self.assertNotIn("ghp_", json.dumps(final))
+        self.assertIn("[REDACTED]", engine.pr_body(final, evidence, final["result"]["evidence_ref"]))
         self.assertIn("return a - b", (self.project.repository / "example.py").read_text())
 
     def test_final_verification_rejects_a_later_task_regression(self):

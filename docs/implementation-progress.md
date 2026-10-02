@@ -11,6 +11,14 @@ Date: 2026-10-03 (Asia/Seoul). Work continues at the user's request. The full ap
 
 ## Resumed progress
 
+- Implemented hourly encrypted snapshots in a background task, with a persisted schedule/health record and seven-day retention of recorded, unchanged archives. The scheduler requires a separately registered existing key; failed backups do not prune prior sets.
+- Restore now persistently pauses dispatch and records conservative snapshot/loss timestamps plus incomplete Runs. Uncheckpointed edits and supervisor receipts remain explicitly excluded; cross-host reconciliation and actual off-host RPO/RTO acceptance remain pending.
+- Complete suite: 46 tests, 45 passed and 1 Unix-only skip; current wheel build passed. The native restart fixture now also runs scheduled backup and verifies its archive checksum.
+- Backed up the actual local state and restored it to a separate empty directory: all Job/Plan/Task/operation/artifact counts matched and restored dispatch stayed paused. Seven actual artifacts were included; there are no successful live coding checkpoints to bundle. Deterministic fixtures verify an unpushed commit separately. Evidence: `.factory/backup-local-acceptance.json`.
+- Registered backup paths in local development engine settings after preserving their original bytes and making the backup. Existing Hermes called doctor/status; engine identity, BACKED_UP status, one-hour interval and seven-day retention matched independent IPC. Existing Hermes settings still match their original backup after excluding our managed MCP entry. Evidence: `.factory/hermes-backup-smoke.json`.
+- Current development engine session: 58414, native PID 29628. Prior session 47801/PID 9924 stopped through IPC and exited with code 0 before restart. Revalidate handles before reuse.
+- Next: remaining service/upgrade acceptance, notification delivery, M3–M6 source implementation and live coding/remote acceptance. Mac connection stays last.
+
 - Added final verification of every approved acceptance/task command at the final checkpoint SHA, before local success or PR publication. Passing final evidence is durable and reused after publication retries.
 - Verification and publication scanning reject a changed HEAD or tracked checkout. Final evidence includes all task evidence, acceptance criteria and exact-SHA test results; PR descriptions now include objective, changed paths, validation and known limits.
 - Reconnection after a Task checkpoint resumes remaining tasks rather than entering publication early. Added actual-command regressions for a later Task breaking an earlier criterion and a test rewriting the committed file.
@@ -31,7 +39,7 @@ Date: 2026-10-03 (Asia/Seoul). Work continues at the user's request. The full ap
 - Supervisor checkpoint suite: 38 tests, 37 passed and 1 Unix-only test skipped on Windows. Wheel build passed and contains the supervisor and all three migrations.
 - Actual existing Hermes called doctor through `.factory/client.yaml`; returned owner and native PID matched independent IPC. Evidence: `.factory/hermes-supervisor-smoke.json`.
 - The supervisor smoke used engine session 50335 / PID 17520; that process is no longer current.
-- Next: remaining publication crash windows, backup/retention and service lifecycle acceptance, then the outstanding M3–M6 implementation. Mac connection stays last.
+- The preceding checkpoint left backup/retention and service lifecycle acceptance for follow-up; backup scheduling/retention is now implemented as recorded above.
 
 ## Earlier paused checkpoint
 
@@ -60,7 +68,7 @@ Date: 2026-10-03 (Asia/Seoul). Work continues at the user's request. The full ap
 - Protected registered read-only verification files and enforced execution of all acceptance-criterion commands. Credential-bearing plans are quarantined before saving or sharing.
 - Added the official Claude adapter using its existing subscription authentication. The live account is authenticated but inference is paused by its weekly limit.
 - Implemented streaming authenticated encryption, consistent DB snapshots, commit bundles, checksummed artifacts, and guarded restore.
-- Current wheel build succeeded and contains the supervisor and all three migrations. The current suite has 39 passing tests and one Unix-only skip. Schema version 3 has explicit migrations and pre-upgrade snapshots; external intents reuse its operation table.
+- Current wheel build succeeded and contains the supervisor and all three migrations. The current suite has 45 passing tests and one Unix-only skip. Schema version 3 has explicit migrations and pre-upgrade snapshots; external intents and backup runtime records reuse existing tables.
 
 ## Current live acceptance
 
