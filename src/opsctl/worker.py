@@ -1,0 +1,238 @@
+import asyncio
+import json
+import os
+import shutil
+import signal
+import subprocess
+import time
+from pathlib import Path
+from typing import Callable
+from uuid import uuid4
+
+from pydantic import Field
+
+from opsctl.errors import FactoryError
+from opsctl.models import StrictModel, WorkerProfile
+
+LOG_LIMIT = 262144
+
+
+class ImplementationResult(StrictModel):
+    completed: bool
+    summary: str = Field(min_length=1, max_length=6000)
+    known_limits: list[str]
+
+
+def executable_prefix(executable: str) -> list[str]:
+    found = shutil.which(executable)
+    if not found:
+        raise FactoryError("AUTH_REQUIRED", "Registered coding CLI is not installed")
+    path = Path(found)
+    if os.name == "nt" and path.suffix.lower() in {".cmd", ".ps1", ".bat"}:
+        package = {"codex": "@openai/codex/bin/codex.js", "claude": "@anthropic-ai/claude-code/cli.js"}.get(path.stem)
+        script = path.parent / "node_modules" / package if package else None
+        if script is None or not script.is_file():
+            raise FactoryError("INVALID_INPUT", "Use a native executable or a supported official CLI launcher")
+        return [shutil.which("node") or "node", str(script)]
+    return [found]
+
+
+def strict_schema(model: type[StrictModel]) -> dict:
+    schema = model.model_json_schema()
+
+    def visit(value):
+        if isinstance(value, dict):
+            if value.get("type") == "object" and "properties" in value:
+                value["required"] = list(value["properties"])
+                value["additionalProperties"] = False
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+    visit(schema)
+    return schema
+
+
+def environment() -> dict[str, str]:
+    if any(os.environ.get(k) for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY")):
+        raise FactoryError("FORBIDDEN_ROUTE", "LLM API key environment is not permitted")
+    allowed = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "HOME",
+               "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "CODEX_HOME", "LANG", "LC_ALL"}
+    env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+    env.update(PYTHONIOENCODING="utf-8", NO_COLOR="1", GIT_TERMINAL_PROMPT="0")
+    return env
+
+
+async def terminate(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    if os.name == "nt":
+        helper = await asyncio.create_subprocess_exec(
+            "taskkill", "/PID", str(proc.pid), "/T", "/F",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        await helper.wait()
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), 3)
+            return
+        except asyncio.TimeoutError:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    await proc.wait()
+
+
+def windows_job(pid: int):
+    import win32api
+    import win32con
+    import win32job
+    handle = win32job.CreateJobObject(None, "software-factory-" + uuid4().hex)
+    try:
+        info = win32job.QueryInformationJobObject(handle, win32job.JobObjectExtendedLimitInformation)
+        info["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(handle, win32job.JobObjectExtendedLimitInformation, info)
+        process = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE, False, pid)
+        try:
+            win32job.AssignProcessToJobObject(handle, process)
+        finally:
+            process.Close()
+        return handle
+    except BaseException:
+        handle.Close()
+        raise
+
+
+async def run_command(argv: list[str], cwd: Path, timeout: float, cancelled: Callable[[], bool],
+                      *, stdin: str | None = None, on_start: Callable[[dict], None] | None = None,
+                      env: dict | None = None) -> dict:
+    options = {"start_new_session": True} if os.name != "nt" else {
+        "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+    proc = await asyncio.create_subprocess_exec(
+        *argv, cwd=cwd, env=env or environment(), stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **options,
+    )
+    job_handle = None
+    if os.name == "nt":
+        try:
+            job_handle = windows_job(proc.pid)
+        except Exception as exc:
+            await terminate(proc)
+            raise FactoryError("PROCESS_ISOLATION_FAILED", "Cannot supervise the worker process tree") from exc
+    if on_start:
+        on_start({"pid": proc.pid, "started_at": time.time(), "kind": "native"})
+
+    async def drain(stream):
+        data = bytearray()
+        while chunk := await stream.read(8192):
+            room = LOG_LIMIT - len(data)
+            if room > 0:
+                data.extend(chunk[:room])
+        return data.decode("utf-8", errors="replace")
+
+    stdout_task = asyncio.create_task(drain(proc.stdout))
+    stderr_task = asyncio.create_task(drain(proc.stderr))
+    if stdin is not None:
+        proc.stdin.write(stdin.encode())
+        await proc.stdin.drain()
+    proc.stdin.close()
+    started = time.monotonic()
+    error = None
+    try:
+        while proc.returncode is None:
+            if cancelled():
+                error = "CANCELLED"
+                await terminate(proc)
+                break
+            if time.monotonic() - started > timeout:
+                error = "TIMEOUT"
+                await terminate(proc)
+                break
+            try:
+                await asyncio.wait_for(proc.wait(), 0.2)
+            except asyncio.TimeoutError:
+                pass
+    except BaseException:
+        await terminate(proc)
+        if job_handle:
+            job_handle.Close()
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        raise
+    if job_handle:
+        job_handle.Close()
+    elif os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    try:
+        stdout, stderr = await asyncio.wait_for(asyncio.gather(stdout_task, stderr_task), 5)
+    except asyncio.TimeoutError as exc:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        raise FactoryError("PROCESS_ISOLATION_FAILED", "A child process retained worker output handles") from exc
+    return {"exit_code": proc.returncode, "stdout": stdout, "stderr": stderr,
+            "wall_seconds": time.monotonic() - started, "error_code": error}
+
+
+def classify(result: dict) -> str:
+    if result["error_code"]:
+        return result["error_code"]
+    text = (result["stdout"] + "\n" + result["stderr"]).lower()
+    if any(x in text for x in ["usage limit", "quota exceeded", "rate limit reached", "weekly limit"]):
+        return "QUOTA_PAUSED"
+    if any(x in text for x in ["not logged in", "authentication failed", "login required", "unauthorized"]):
+        return "AUTH_REQUIRED"
+    return "WORKER_FAILED" if result["exit_code"] else "OK"
+
+
+async def execute(profile: WorkerProfile, worktree: Path, prompt: str,
+                  output_model: type[StrictModel], cancelled: Callable[[], bool],
+                  on_start: Callable[[dict], None], *, planning: bool = False) -> tuple[StrictModel, dict]:
+    if profile.mode != "native-development":
+        raise FactoryError("SANDBOX_UNAVAILABLE", "Container profile must pass its platform acceptance before execution")
+    run_dir = worktree.parent
+    schema_file, output_file = run_dir / "response.schema.json", run_dir / "response.json"
+    schema_file.write_text(json.dumps(strict_schema(output_model)), encoding="utf-8")
+    if profile.provider != "codex":
+        raise FactoryError("WORKER_UNAVAILABLE", "Claude adapter has not been enabled yet")
+    # Pass path-bearing tables as one TOML value: dotted -c keys can misparse dots in paths.
+    workspace_key = json.dumps(worktree.as_posix())
+    git_key = json.dumps((run_dir / "repo" / ".git").as_posix())
+    permission_table = ('permissions={"factory-run"={extends=":workspace",workspace_roots={' + workspace_key + '=true},'
+        'filesystem={":minimal"="read",' + ('":root"="read",' if os.name == "nt" else '')
+        + '":workspace_roots"={"."="' + ("read" if planning else "write") + '"},'
+        + workspace_key + '="' + ("read" if planning else "write")
+        + '",' + git_key + '="read"},network={enabled=false}}}')
+    args = executable_prefix(profile.executable) + [
+        "exec", "--json", "--ignore-user-config",
+        "-c", 'projects={' + workspace_key + '={trust_level="trusted"}}',
+        "-c", 'default_permissions="factory-run"',
+        "-c", permission_table,
+        "-c", 'approval_policy="never"',
+        "--cd", str(worktree), "--output-schema", str(schema_file), "--output-last-message", str(output_file),
+    ]
+    if profile.model:
+        args += ["--model", profile.model]
+    args += ["-"]
+    result = await run_command(args, worktree, profile.max_wall_seconds, cancelled,
+                               stdin=prompt, on_start=on_start)
+    code = classify(result)
+    if code != "OK":
+        raise FactoryError(code, "Coding CLI did not complete successfully", retryable=code in {"TIMEOUT", "WORKER_FAILED"})
+    if not output_file.is_file() or output_file.stat().st_size > 2_000_000:
+        raise FactoryError("INVALID_WORKER_OUTPUT", "CLI result file is missing or too large")
+    try:
+        model = output_model.model_validate_json(output_file.read_bytes())
+    except ValueError as exc:
+        raise FactoryError("INVALID_WORKER_OUTPUT", "CLI output does not match the registered result schema") from exc
+    return model, result

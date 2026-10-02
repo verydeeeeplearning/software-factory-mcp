@@ -1,0 +1,153 @@
+"""Controller-only GitHub App authentication and idempotent shared records."""
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+import httpx
+import jwt
+
+from opsctl.errors import FactoryError
+from opsctl.models import GitHubConfig
+from opsctl.workspace import SHA
+
+
+class GitHub:
+    def __init__(self, config: GitHubConfig, *, transport: httpx.BaseTransport | None = None):
+        self.config = config
+        self.http = httpx.Client(base_url="https://api.github.com", timeout=20, transport=transport,
+            follow_redirects=False, headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10"})
+        self.token: str | None = None
+        self.token_until = 0.0
+
+    def close(self):
+        self.http.close()
+
+    @property
+    def repository_path(self) -> str:
+        return f"/repos/{self.config.owner}/{self.config.repository}"
+
+    def installation_token(self, *, refresh: bool = False) -> str:
+        if self.token and self.token_until > time.time() + 60 and not refresh:
+            return self.token
+        path = self.config.private_key_file
+        if path.is_symlink() or not path.is_file():
+            raise FactoryError("AUTH_REQUIRED", "GitHub App key is unavailable")
+        now = int(time.time())
+        try:
+            signed = jwt.encode({"iat": now - 60, "exp": now + 540, "iss": str(self.config.app_id)},
+                                path.read_bytes(), algorithm="RS256")
+            response = self.http.post(f"/app/installations/{self.config.installation_id}/access_tokens",
+                headers={"Authorization": f"Bearer {signed}"},
+                json={"repositories": [self.config.repository], "permissions": {
+                    "contents": "write", "issues": "write", "pull_requests": "write",
+                    "checks": "read", "actions": "read"}})
+        except (OSError, ValueError, jwt.PyJWTError, httpx.HTTPError) as exc:
+            raise FactoryError("AUTH_REQUIRED", "GitHub App authentication failed") from exc
+        self._check(response)
+        data = response.json()
+        if not isinstance(data.get("token"), str):
+            raise FactoryError("AUTH_REQUIRED", "GitHub did not return an installation token")
+        from datetime import datetime
+        self.token = data["token"]
+        self.token_until = datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00")).timestamp()
+        return self.token
+
+    @staticmethod
+    def _check(response: httpx.Response) -> None:
+        if response.status_code in (401, 403):
+            raise FactoryError("NOT_AUTHORIZED", "GitHub denied the controller's request")
+        if response.status_code == 429 or response.status_code >= 500:
+            raise FactoryError("GITHUB_UNAVAILABLE", "GitHub is temporarily unavailable", retryable=True)
+        if not 200 <= response.status_code < 300:
+            raise FactoryError("GITHUB_ERROR", f"GitHub returned HTTP {response.status_code}")
+
+    def request(self, method: str, path: str, *, params=None, data=None, refresh: bool = False):
+        try:
+            response = self.http.request(method, path, params=params, json=data,
+                headers={"Authorization": f"Bearer {self.installation_token(refresh=refresh)}"})
+        except httpx.HTTPError as exc:
+            raise FactoryError("GITHUB_UNAVAILABLE", "GitHub response is uncertain; reconcile before retry", retryable=True) from exc
+        if response.status_code == 401 and not refresh:
+            return self.request(method, path, params=params, data=data, refresh=True)
+        self._check(response)
+        return response.json() if response.content else None
+
+    def list_pages(self, path: str, *, params: dict | None = None) -> list[dict]:
+        result = []
+        for page in range(1, 101):
+            items = self.request("GET", path, params={**(params or {}), "per_page": 100, "page": page})
+            if not isinstance(items, list):
+                raise FactoryError("GITHUB_ERROR", "GitHub returned an unexpected collection")
+            result.extend(items)
+            if len(items) < 100:
+                return result
+        raise FactoryError("GITHUB_ERROR", "GitHub collection exceeds its reconciliation limit")
+
+    def head(self, branch: str) -> str:
+        data = self.request("GET", f"{self.repository_path}/git/ref/heads/{quote(branch, safe='')}")
+        sha = data.get("object", {}).get("sha", "")
+        if not SHA.fullmatch(sha):
+            raise FactoryError("GITHUB_ERROR", "GitHub returned an invalid commit")
+        return sha
+
+    @staticmethod
+    def marker(kind: str, identity: str, digest: str) -> str:
+        return f"<!-- software-factory:{kind}:{identity}:{digest} -->"
+
+    def plan_issue(self, plan_id: str, digest: str, title: str, body: str) -> dict:
+        marker = self.marker("plan", plan_id, digest)
+        for issue in self.list_pages(f"{self.repository_path}/issues", params={"state": "all"}):
+            if marker in (issue.get("body") or "") and "pull_request" not in issue:
+                return issue
+        return self.request("POST", f"{self.repository_path}/issues", data={"title": title[:200], "body": body + "\n\n" + marker})
+
+    def approved_actors(self, issue_number: int, digest: str, allowed_actor_ids: set[int]) -> set[int]:
+        issue = self.request("GET", f"{self.repository_path}/issues/{issue_number}")
+        if f":{digest} -->" not in (issue.get("body") or ""):
+            return set()
+        actors = set()
+        for comment in self.list_pages(f"{self.repository_path}/issues/{issue_number}/comments"):
+            user = comment.get("user") or {}
+            actor_id = user.get("id")
+            if (user.get("type") == "User" and actor_id in allowed_actor_ids
+                    and (comment.get("body") or "").strip() == f"/factory-approve {digest}"):
+                actors.add(actor_id)
+        return actors
+
+    def draft_pr(self, job_id: str, result_sha: str, branch: str, base: str, title: str, body: str) -> dict:
+        if not branch.startswith("factory/") or not SHA.fullmatch(result_sha):
+            raise FactoryError("NOT_AUTHORIZED", "Only verified automation branches can be published")
+        marker = self.marker("pr", job_id, result_sha)
+        existing = self.list_pages(f"{self.repository_path}/pulls", params={"state": "all", "head": f"{self.config.owner}:{branch}"})
+        for pr in existing:
+            if marker in (pr.get("body") or "") and pr.get("head", {}).get("sha") == result_sha:
+                return pr
+        if self.head(branch) != result_sha:
+            raise FactoryError("EVIDENCE_MISMATCH", "Remote branch does not match the verified result")
+        return self.request("POST", f"{self.repository_path}/pulls", data={
+            "head": branch, "base": base, "title": title[:200], "body": body + "\n\n" + marker, "draft": True})
+
+    def ci(self, result_sha: str) -> dict:
+        if not SHA.fullmatch(result_sha):
+            raise FactoryError("INVALID_INPUT", "Invalid CI commit")
+        required = set(self.config.required_checks)
+        if not required:
+            return {"status": "unknown", "reason": "No required checks are registered", "result_sha": result_sha}
+        checks = {}
+        for page in range(1, 101):
+            response = self.request("GET", f"{self.repository_path}/commits/{result_sha}/check-runs",
+                                    params={"per_page": 100, "page": page, "filter": "latest"})
+            runs = response.get("check_runs", [])
+            for run in runs:
+                if run.get("head_sha") == result_sha:
+                    checks[run["name"]] = run
+            if len(runs) < 100:
+                break
+        missing = required - checks.keys()
+        failed = [name for name in required & checks.keys() if checks[name].get("status") == "completed"
+                  and checks[name].get("conclusion") != "success"]
+        pending = [name for name in required & checks.keys() if checks[name].get("status") != "completed"]
+        return {"status": "failed" if failed else "pending" if missing or pending else "green",
+                "result_sha": result_sha, "missing": sorted(missing), "failed": failed,
+                "checks": [{"name": n, "url": checks[n].get("html_url"), "conclusion": checks[n].get("conclusion")}
+                           for n in sorted(required & checks.keys())]}

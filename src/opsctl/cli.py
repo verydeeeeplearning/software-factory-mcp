@@ -1,0 +1,116 @@
+import argparse
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+
+import yaml
+
+from opsctl import __version__
+from opsctl import config as configuration
+from opsctl.engine import Engine
+from opsctl.errors import FactoryError
+from opsctl.ipc import call
+from opsctl.models import Project
+
+
+def initialize(path: Path, development: bool) -> dict:
+    if path.exists():
+        raise FactoryError("CONFIG_EXISTS", "Configuration already exists; it was not changed")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {"schema_version": "1", "state_dir": "state", "principal": "local-operator",
+            "projects": [], "development": development, "poll_seconds": 0.5}
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    if os.name != "nt":
+        path.chmod(0o600)
+    return {"status": "CREATED", "config": str(path.resolve())}
+
+
+def register(path: Path, project_file: Path) -> dict:
+    configuration.load_model(project_file, Project)
+    config = configuration.settings(path)
+    if project_file.resolve() in config.projects:
+        return {"status": "ALREADY_REGISTERED"}
+    config.projects.append(project_file.resolve())
+    # Validate all files before changing the installation's registered-project set.
+    configuration.projects(config)
+    backup = path.with_suffix(path.suffix + ".before-register")
+    if not backup.exists():
+        backup.write_bytes(path.read_bytes())
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False), encoding="utf-8")
+    temporary.replace(path)
+    return {"status": "REGISTERED", "project_file": str(project_file.resolve()),
+            "next_action": "Restart engine to register the updated project set"}
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description="Software Factory engine control")
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--config", type=Path, default=Path(".factory/settings.yaml"))
+    commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init")
+    init.add_argument("--development", action="store_true")
+    commands.add_parser("engine")
+    doctor = commands.add_parser("doctor")
+    doctor.add_argument("--project")
+    registered = commands.add_parser("register")
+    registered.add_argument("project_file", type=Path)
+    commands.add_parser("stop")
+    backup = commands.add_parser("backup")
+    backup.add_argument("destination", type=Path)
+    backup.add_argument("--key-file", type=Path, required=True)
+    restore = commands.add_parser("restore")
+    restore.add_argument("source", type=Path)
+    restore.add_argument("destination", type=Path)
+    restore.add_argument("--key-file", type=Path, required=True)
+    query = commands.add_parser("call")
+    query.add_argument("method")
+    query.add_argument("arguments", help="JSON arguments")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        if args.command == "init":
+            result = initialize(args.config, args.development)
+        elif args.command == "register":
+            result = register(args.config, args.project_file)
+        elif args.command == "restore":
+            from opsctl.recovery import restore_backup
+            result = restore_backup(args.source, args.destination, args.key_file)
+        else:
+            config = configuration.settings(args.config)
+            if args.command == "engine":
+                Engine(config).run()
+                return
+            if args.command == "doctor":
+                result = call(config, "factory_doctor", {"project_id": args.project})
+            elif args.command == "backup":
+                from opsctl.recovery import create_backup
+                from opsctl.state import Store
+                result = create_backup(Store(config.state_dir / "state.db"), config.state_dir,
+                                       args.destination, args.key_file)
+            elif args.command == "stop":
+                result = call(config, "operator_stop", {})
+            else:
+                result = call(config, args.method, json.loads(args.arguments))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if result.get("status") == "ERROR":
+            raise SystemExit(1)
+    except FactoryError as exc:
+        print(json.dumps(exc.result(), ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(1)
+    except (OSError, ValueError):
+        print(json.dumps(FactoryError("INVALID_INPUT", "Configuration or input is invalid").result()), file=sys.stderr)
+        raise SystemExit(1)
+
+
+def engine_main() -> None:
+    parser = argparse.ArgumentParser(description="Persistent Software Factory engine")
+    parser.add_argument("--config", type=Path, required=True)
+    args = parser.parse_args()
+    main(["--config", str(args.config), "engine"])
+
+
+if __name__ == "__main__":
+    main()

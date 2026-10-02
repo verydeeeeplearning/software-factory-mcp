@@ -1,0 +1,171 @@
+"""Authenticated, bounded JSON over local IPC; never unpickle client input."""
+
+import ctypes
+import hashlib
+import json
+import os
+import socket
+import struct
+import threading
+from multiprocessing import AuthenticationError
+from multiprocessing.connection import Client, Listener
+from pathlib import Path
+from typing import Callable
+
+from opsctl.errors import FactoryError
+from opsctl.models import Settings
+
+MAX_MESSAGE = 65536
+
+
+def address(config: Settings) -> tuple[str, str]:
+    if os.name == "nt":
+        token = hashlib.sha256(str(config.state_dir).encode()).hexdigest()[:20]
+        return rf"\\.\pipe\software-factory-{token}", "AF_PIPE"
+    return str(config.socket_path or (config.state_dir / "engine.sock")), "AF_UNIX"
+
+
+def key_path(config: Settings) -> Path:
+    return config.state_dir / "ipc.key"
+
+
+def initialize_key(config: Settings) -> bytes:
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    path = key_path(config)
+    if path.is_symlink():
+        raise FactoryError("NOT_AUTHORIZED", "IPC key cannot be a symlink")
+    if not path.exists():
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(os.urandom(32))
+    key = path.read_bytes()
+    if len(key) != 32:
+        raise FactoryError("NOT_AUTHORIZED", "Invalid IPC authentication key")
+    return key
+
+
+def peer_uid(fd: int) -> int:
+    sock = socket.socket(fileno=fd)
+    try:
+        if hasattr(socket, "SO_PEERCRED"):
+            return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+        libc = ctypes.CDLL(None, use_errno=True)
+        uid, gid = ctypes.c_uint(), ctypes.c_uint()
+        if libc.getpeereid(fd, ctypes.byref(uid), ctypes.byref(gid)) != 0:
+            raise OSError(ctypes.get_errno(), "Cannot verify peer identity")
+        return uid.value
+    finally:
+        sock.detach()
+
+
+def call(config: Settings, method: str, arguments: dict, timeout: float = 10) -> dict:
+    endpoint, family = address(config)
+    try:
+        key = key_path(config).read_bytes()
+        with Client(endpoint, family=family, authkey=key) as conn:
+            data = json.dumps({"version": 1, "method": method, "arguments": arguments}).encode()
+            if len(data) > MAX_MESSAGE:
+                raise FactoryError("INVALID_INPUT", "IPC request exceeds its size limit")
+            conn.send_bytes(data)
+            if not conn.poll(timeout):
+                raise FactoryError("ENGINE_UNAVAILABLE", "Engine did not respond in time", retryable=True)
+            return json.loads(conn.recv_bytes(MAX_MESSAGE))
+    except FactoryError:
+        raise
+    except (OSError, EOFError, ValueError, AuthenticationError) as exc:
+        raise FactoryError("ENGINE_UNAVAILABLE", "Engine is unavailable or returned invalid data", retryable=True) from exc
+
+
+class IPCServer:
+    def __init__(self, config: Settings, handler: Callable[[str, dict], dict]):
+        self.config, self.handler = config, handler
+        self.stop = threading.Event()
+        self.endpoint, self.family = address(config)
+        self.key = initialize_key(config)
+        self.listener: Listener | None = None
+
+    def start(self) -> None:
+        if self.family == "AF_UNIX":
+            path = Path(self.endpoint)
+            if len(str(path).encode()) > 100:
+                raise FactoryError("INVALID_INPUT", "Unix socket path is too long")
+            if path.exists():
+                path.unlink()  # Engine lifetime lock is already held before this call.
+        self.listener = Listener(self.endpoint, family=self.family, authkey=self.key)
+        if self.family == "AF_UNIX":
+            Path(self.endpoint).chmod(0o660)
+        threading.Thread(target=self._accept, daemon=True, name="factory-ipc").start()
+
+    def _accept(self) -> None:
+        while not self.stop.is_set():
+            try:
+                conn = self.listener.accept()
+                threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+            except (OSError, EOFError, AuthenticationError):
+                if self.stop.is_set():
+                    return
+
+    def _serve(self, conn) -> None:
+        with conn:
+            try:
+                if self.family == "AF_UNIX" and not self.config.development:
+                    if peer_uid(conn.fileno()) not in self.config.allowed_peer_uids:
+                        raise FactoryError("NOT_AUTHORIZED", "IPC peer UID is not allowed")
+                if not conn.poll(5):
+                    return
+                request = json.loads(conn.recv_bytes(MAX_MESSAGE))
+                if (not isinstance(request, dict) or set(request) != {"version", "method", "arguments"}
+                        or request["version"] != 1 or not isinstance(request["arguments"], dict)):
+                    raise FactoryError("INVALID_INPUT", "Invalid IPC envelope")
+                response = self.handler(request["method"], request["arguments"])
+            except FactoryError as exc:
+                response = exc.result()
+            except (OSError, ValueError, TypeError):
+                response = FactoryError("INVALID_INPUT", "Invalid IPC request").result()
+            except Exception:
+                response = FactoryError("INTERNAL_ERROR", "Engine request failed").result()
+            data = json.dumps(response, ensure_ascii=False).encode()
+            if len(data) > MAX_MESSAGE:
+                data = json.dumps(FactoryError("RESPONSE_TOO_LARGE", "Use pagination to retrieve this result").result()).encode()
+            try:
+                conn.send_bytes(data)
+            except (OSError, EOFError):
+                pass  # Durable enqueue is not rolled back when a client disconnects.
+
+    def close(self) -> None:
+        self.stop.set()
+        if self.listener:
+            self.listener.close()
+
+
+class EngineLock:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = path.open("a+b")
+        if self.file.tell() == 0:
+            self.file.write(b"0")
+            self.file.flush()
+        self.file.seek(0)
+
+    def __enter__(self):
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            self.file.close()
+            raise FactoryError("ENGINE_ALREADY_RUNNING", "Another engine owns this state directory") from exc
+        return self
+
+    def __exit__(self, *args):
+        if os.name == "nt":
+            import msvcrt
+            self.file.seek(0)
+            msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(self.file, fcntl.LOCK_UN)
+        self.file.close()
