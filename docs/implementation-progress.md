@@ -1,15 +1,26 @@
 # Implementation progress
 
-Date: 2026-10-02. Implementation is paused at the user's request. The full approved plan remains the objective for a later resume. This file records evidence, not completion claims.
+Date: 2026-10-02. Work resumed at the user's request. The full approved plan remains the objective. This file records evidence, not completion claims.
 
 ## User steering
 
 - Develop before connecting the Mac mini; final Mac connection and acceptance happen last.
 - Use the currently installed local Hermes Agent for tests.
 - Continue independent implementation while final environment integration remains pending.
-- Latest instruction: stop implementation here and continue later. No automatic continuation is authorized while paused.
+- Latest instruction: continue implementation from the saved checkpoint.
 
-## Paused checkpoint
+## Resumed progress
+
+- Added a separate controller supervisor for coding and verification stages. Its bounded result, cancellation marker, request digest, and OS process birth identity survive engine death.
+- Engine restart reconnects validated receipts using the same Run and attempt, increases the lease generation, and fences the old owner. Incomplete receipts or unconfirmed cleanup block resume/dispatch rather than starting another worker.
+- Real Windows process tests killed the native observer/engine PID, verified the supervisor survived, and completed the same Run. A pipeline fixture reused its test-only worker result and actual verification result; coding/verification counters remained one. This is not proof of real model coding success.
+- Added a supervisor-owned Windows Job Object before child creation, trusted bootstrap working directory, cancellation-before-new-work guards, and Unix process-group cleanup. Darwin birth-time code follows the public OS structure but remains untested on the actual Mac.
+- Latest complete suite: 38 tests, 37 passed and 1 Unix-only test skipped on Windows. Wheel build passed and contains the supervisor and all three migrations.
+- Actual existing Hermes called doctor through `.factory/client.yaml`; returned owner and native PID matched independent IPC. Evidence: `.factory/hermes-supervisor-smoke.json`.
+- Current development engine session: 50335, native PID 17520, no coding job started by this smoke. Revalidate before using a recorded handle.
+- Next: remaining publication crash windows, backup/retention and service lifecycle acceptance, then the outstanding M3–M6 implementation. Mac connection stays last.
+
+## Earlier paused checkpoint
 
 - Saved connection-only MCP client settings and CLI registration/removal, preserving existing Hermes settings and evidence. Existing Hermes now uses `.factory/client.yaml`; it successfully discovered seven tools after the change.
 - Unix IPC uses OS peer identity without giving the client an engine-state key. Only the engine's OS identity may invoke operator controls. Windows remains authenticated Named Pipe development mode.
@@ -36,7 +47,7 @@ Date: 2026-10-02. Implementation is paused at the user's request. The full appro
 - Protected registered read-only verification files and enforced execution of all acceptance-criterion commands. Credential-bearing plans are quarantined before saving or sharing.
 - Added the official Claude adapter using its existing subscription authentication. The live account is authenticated but inference is paused by its weekly limit.
 - Implemented streaming authenticated encryption, consistent DB snapshots, commit bundles, checksummed artifacts, and guarded restore.
-- The previous package wheel build succeeded and contained all three migrations. The latest source suite has 34 passing tests and one Unix-only skip; a wheel rebuild is pending after the latest source changes. Schema version 3 has explicit migrations and pre-upgrade snapshots.
+- Current wheel build succeeded and contains the supervisor and all three migrations. The current suite has 37 passing tests and one Unix-only skip. Schema version 3 has explicit migrations and pre-upgrade snapshots.
 
 ## Current live acceptance
 
@@ -48,7 +59,7 @@ Earlier live Hermes smokes called doctor/status and returned engine identities m
 
 ## Remaining implementation
 
-- Finish local live coding acceptance, surviving-process reconciliation, complete restart/quota scenarios, and operational acceptance of emergency pause/retry behavior.
+- Finish local live coding acceptance, remaining publication/process crash windows, complete restart/quota scenarios, and actual macOS/container acceptance of supervisor/identity/cleanup behavior.
 - Run actual GitHub App approval, scanner, branch push, Draft PR, and CI acceptance after the testing repository is supplied. Pipeline source wiring and deterministic checks exist; live acceptance does not.
 - Finish install/upgrade/uninstall and macOS/container files and enforcement.
 - Implement M3 identity/Council/conflicts/parallel workers and cross-model review.

@@ -285,6 +285,28 @@ class Store:
         with self.transaction() as db:
             db.execute("UPDATE runs SET process_json=? WHERE run_id=? AND ended_at IS NULL", (encode(identity), run_id))
 
+    def open_runs(self) -> list[dict]:
+        with closing(self.connect()) as db:
+            return [row_data(row) for row in db.execute("SELECT * FROM runs WHERE ended_at IS NULL ORDER BY started_at")]
+
+    def reattach(self, job_id: str, run_id: str, owner: str, version: int, lease_seconds: float) -> dict:
+        with self.transaction() as db:
+            job = self._job(db, job_id)
+            run = db.execute("SELECT * FROM runs WHERE run_id=? AND job_id=? AND ended_at IS NULL", (run_id, job_id)).fetchone()
+            if (job["version"] != version or job["status"] not in {"RUNNING", "VERIFYING", "CANCEL_REQUESTED"}
+                    or run is None or run["generation"] != job["generation"]):
+                raise FactoryError("STALE_VERSION", "Run ownership changed before reconnection")
+            generation = job["generation"] + 1
+            db.execute("UPDATE jobs SET generation=?,version=version+1,updated_at=? WHERE job_id=?",
+                       (generation, time.time(), job_id))
+            db.execute("UPDATE runs SET generation=?,owner=?,lease_until=? WHERE run_id=?",
+                       (generation, owner, time.time() + lease_seconds, run_id))
+            task = db.execute("SELECT * FROM tasks WHERE task_id=?", (run["task_id"],)).fetchone() if run["task_id"] else None
+            result = self._job(db, job_id)
+            result.update(run_id=run_id, task=row_data(task) if task and task["status"] != "SUCCEEDED" else None, reconnected=True)
+            self._event(db, result, "RECONNECTED", {"run_id": run_id, "previous_generation": run["generation"], "generation": generation})
+            return result
+
     @staticmethod
     def _change(db: sqlite3.Connection, job: dict, status: str, result: dict) -> dict:
         if status not in TRANSITIONS.get(job["status"], set()):

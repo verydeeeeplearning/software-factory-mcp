@@ -22,7 +22,7 @@ from opsctl.models import INPUTS, PlanResult, Settings, TERMINAL
 from opsctl.github import GitHub
 from opsctl.policy import authorize, delegated, validate_plan
 from opsctl.state import Store
-from opsctl import publication, workspace, worker
+from opsctl import publication, supervisor, workspace, worker
 
 log = logging.getLogger(__name__)
 
@@ -107,6 +107,7 @@ class Engine:
             "schema_version": "1", "status": "DEVELOPMENT" if self.config.development else "BLOCKED",
             "summary": "Engine is reachable", "package_version": __version__, "platform": platform.system(),
             "engine_owner": self.owner, "project_ids": [p.project_id for p in projects],
+            "engine_pid": os.getpid(),
             "disk_free_bytes": shutil.disk_usage(self.config.state_dir).free,
             "quota_status": "unknown", "production_deployment_enabled": False,
             "dispatch_paused": self.store.dispatch_paused(),
@@ -197,6 +198,9 @@ class Engine:
     def factory_resume(self, request) -> dict:
         job = self.store.job(request.job_id)
         project = self.project(job["project_id"])
+        for run in job["runs"]:
+            if run["ended_at"] is None and not self.run_stopped(run):
+                raise FactoryError("RUN_ACTIVE", "Previous execution has not been confirmed stopped")
         if job["kind"] == "implement":
             _, plan = self.checked_plan(job["plan_id"], job["plan_version"])
             self.check_approval(project, plan, cached=True)
@@ -219,13 +223,19 @@ class Engine:
                 raise FactoryError("STALE_PLAN", "Project configuration changed")
             if job["kind"] == "implement":
                 _, plan = await asyncio.to_thread(self.checked_plan, job["plan_id"], job["plan_version"])
-                await asyncio.to_thread(self.check_approval, project, plan)
+                if not job.get("reconnected"):
+                    await asyncio.to_thread(self.check_approval, project, plan)
                 if job["task"] is None:
                     await self.publish(job, project)
                     return
-            worktree = await asyncio.to_thread(workspace.prepare, project, self.config.state_dir,
-                run_id, job["result"].get("checkpoint_sha", job["payload"]["base_sha"]),
-                Path(job["result"]["checkpoint_repository"]) if job["result"].get("checkpoint_repository") else None)
+            if job.get("reconnected"):
+                worktree = self.config.state_dir / "workspaces" / run_id / "task"
+                if not worktree.is_dir() or worktree.is_symlink():
+                    raise FactoryError("SUPERVISOR_UNCERTAIN", "Run workspace is unavailable")
+            else:
+                worktree = await asyncio.to_thread(workspace.prepare, project, self.config.state_dir,
+                    run_id, job["result"].get("checkpoint_sha", job["payload"]["base_sha"]),
+                    Path(job["result"]["checkpoint_repository"]) if job["result"].get("checkpoint_repository") else None)
             cancelled = lambda: self.cancelled(job["job_id"])
             on_start = lambda identity: self.store.process(run_id, identity)
             if job["kind"] == "plan":
@@ -247,7 +257,8 @@ class Engine:
                     result = PlanResult.model_validate(self.store.plan(saved["plan_id"], saved["plan_version"])["result"])
                     plan_ref = {k: saved[k] for k in ("plan_id", "plan_version", "payload_digest")}
                 else:
-                    result, logs = await worker.execute(project.worker, worktree, prompt, PlanResult, cancelled, on_start, planning=True)
+                    result, logs = await worker.execute(project.worker, worktree, prompt, PlanResult, cancelled, on_start,
+                                                       planning=True, recover=job.get("reconnected", False))
                     self.artifacts.write(job["job_id"], "worker-log", logs, run_id)
                     if any(pattern.search(result.model_dump_json()) for pattern in SECRET_PATTERNS):
                         raise FactoryError("SECRET_DETECTED", "Plan output contains credential material")
@@ -263,6 +274,12 @@ class Engine:
                 await self.implement(job, project, worktree, cancelled, on_start)
         except FactoryError as exc:
             current = self.store.job(job["job_id"])
+            cleaned = await supervisor.cancel(self.config.state_dir / "workspaces" / run_id)
+            if not cleaned:
+                if current["generation"] == generation and current["status"] in {"RUNNING", "VERIFYING", "CANCEL_REQUESTED"}:
+                    self.store.change(job["job_id"], "BLOCKED", {"summary": "Execution cleanup is unconfirmed",
+                        "error_code": "SUPERVISOR_UNCERTAIN", "next_action": "operator_review"}, expected_version=current["version"])
+                return  # Retain an open Run: resume and dispatch cannot assume it is stopped.
             if current["status"] == "CANCEL_REQUESTED" or exc.code == "CANCELLED":
                 if current["status"] in {"RUNNING", "VERIFYING"}:
                     current = self.store.cancel(job["job_id"], current["version"], "Execution cancelled")
@@ -296,9 +313,11 @@ class Engine:
             self.store.finish_run(run_id, {"error_code": exc.code})
         except Exception:
             log.exception("Engine execution failed for %s", job["job_id"])
-            self.store.finish_run(run_id, {"error_code": "INTERNAL_ERROR"})
+            cleaned = await supervisor.cancel(self.config.state_dir / "workspaces" / run_id)
+            if cleaned:
+                self.store.finish_run(run_id, {"error_code": "INTERNAL_ERROR"})
             current = self.store.job(job["job_id"])
-            status = "CANCELLED" if current["status"] == "CANCEL_REQUESTED" else "FAILED"
+            status = "BLOCKED" if not cleaned else "CANCELLED" if current["status"] == "CANCEL_REQUESTED" else "FAILED"
             self.store.change(job["job_id"], status, {"summary": "Execution failed; inspect engine diagnostics"})
 
     def share_plan(self, project, job, reference, result):
@@ -364,11 +383,13 @@ class Engine:
              "repository_context": await asyncio.to_thread(workspace.context_snapshot, worktree,
                  task["allowed_paths"], project.forbidden_paths),
              "test_commands": [c.model_dump() for c in project.test_commands if c.id in task["test_command_ids"]]}, ensure_ascii=False)
-        result, logs = await worker.execute(project.worker, worktree, prompt, worker.ImplementationResult, cancelled, on_start)
+        result, logs = await worker.execute(project.worker, worktree, prompt, worker.ImplementationResult, cancelled, on_start,
+                                            recover=job.get("reconnected", False))
         self.artifacts.write(job["job_id"], "worker-log", logs, job["run_id"])
         if not result.completed:
             raise FactoryError("WORKER_BLOCKED", "Worker did not complete the requested task")
-        self.store.change(job["job_id"], "VERIFYING", generation=job["generation"])
+        if self.store.job(job["job_id"])["status"] != "VERIFYING":
+            self.store.change(job["job_id"], "VERIFYING", generation=job["generation"])
         write_denied = project.forbidden_paths + project.read_only_paths
         result_sha = await asyncio.to_thread(workspace.commit_result, worktree, task["allowed_paths"], write_denied)
         paths = await asyncio.to_thread(workspace.verify_commit, worktree, job["payload"]["base_sha"],
@@ -378,7 +399,8 @@ class Engine:
         tests = []
         for command in project.test_commands:
             if command.id in task["test_command_ids"]:
-                output = await worker.run_command(command.argv, worktree, command.timeout_seconds, cancelled)
+                output = await worker.verify_command(command.argv, worktree, command.timeout_seconds, command.id,
+                    cancelled, on_start, recover=job.get("reconnected", False))
                 ref = self.artifacts.write(job["job_id"], "test-output", output, job["run_id"])
                 if output["error_code"]:
                     raise FactoryError(output["error_code"], "Verification command did not finish")
@@ -434,8 +456,18 @@ class Engine:
             loop = asyncio.get_running_loop()
             for signum in (signal.SIGTERM, signal.SIGINT):
                 loop.add_signal_handler(signum, self.handle, "operator_stop", {})
-        # A process surviving an old engine is not automatically a resumable verified run.
+        reconnect = []
         for job in self.store.unfinished():
+            details = self.store.job(job["job_id"])
+            run = details["runs"][-1] if details["runs"] else None
+            if run and supervisor.stages(self.config.state_dir / "workspaces" / run["run_id"]):
+                try:
+                    for stage in supervisor.stages(self.config.state_dir / "workspaces" / run["run_id"]):
+                        supervisor.inspect(stage)
+                    reconnect.append(self.store.reattach(job["job_id"], run["run_id"], self.owner, job["version"], 30))
+                    continue
+                except FactoryError:
+                    pass
             self.store.change(job["job_id"], "BLOCKED", {"summary": "Engine restarted; previous run requires reconciliation"})
         while not self.stop.is_set():
             await asyncio.to_thread(self.poll_approvals)
@@ -443,7 +475,9 @@ class Engine:
             if self.stop.is_set():
                 break
             limits = {p.project_id: p.worker.max_attempts for p in self.projects.values()}
-            job = self.store.claim(self.owner, 30, limits)
+            job = reconnect.pop(0) if reconnect else None
+            if job is None and all(self.run_stopped(run) for run in self.store.open_runs()):
+                job = self.store.claim(self.owner, 30, limits)
             if job:
                 execution = asyncio.create_task(self.execute(job))
                 while not execution.done():
@@ -455,6 +489,24 @@ class Engine:
                 await execution
             else:
                 await asyncio.sleep(self.config.poll_seconds)
+
+    def run_stopped(self, run):
+        folders = supervisor.stages(self.config.state_dir / "workspaces" / run["run_id"])
+        try:
+            if folders:
+                statuses = [supervisor.inspect(folder) for folder in folders]
+                return all(status["state"] == "exited" and (status.get("outcome") or status.get("launch_failed")) for status in statuses)
+            process = run["process"]
+            if process.get("pid"):
+                current = supervisor.fingerprint(process["pid"])
+                if current is None:
+                    return True
+                if process.get("birth"):
+                    return current != process["birth"]
+                return False  # Legacy wall-clock PID records cannot establish ownership.
+            return True
+        except FactoryError:
+            return False
 
     def run(self):
         with EngineLock(self.config.state_dir / "engine.lock"):

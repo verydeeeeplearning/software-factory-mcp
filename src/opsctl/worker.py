@@ -170,13 +170,18 @@ async def run_command(argv: list[str], cwd: Path, timeout: float, cancelled: Cal
         await terminate(proc)
         if job_handle:
             job_handle.Close()
+        elif os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
         raise
     if job_handle:
         job_handle.Close()
     elif os.name != "nt":
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
+            os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
     try:
@@ -203,7 +208,7 @@ def classify(result: dict) -> str:
     return "WORKER_FAILED" if result["exit_code"] else "OK"
 
 
-async def execute(profile: WorkerProfile, worktree: Path, prompt: str,
+async def execute_direct(profile: WorkerProfile, worktree: Path, prompt: str,
                   output_model: type[StrictModel], cancelled: Callable[[], bool],
                   on_start: Callable[[dict], None], *, planning: bool = False) -> tuple[StrictModel, dict]:
     if profile.mode != "native-development":
@@ -274,3 +279,20 @@ async def execute(profile: WorkerProfile, worktree: Path, prompt: str,
     except ValueError as exc:
         raise FactoryError("INVALID_WORKER_OUTPUT", "CLI output does not match the registered result schema") from exc
     return model, result
+
+
+async def execute(profile: WorkerProfile, worktree: Path, prompt: str,
+                  output_model: type[StrictModel], cancelled: Callable[[], bool],
+                  on_start: Callable[[dict], None], *, planning: bool = False, recover: bool = False):
+    from opsctl.supervisor import Request, execute as supervised
+    request = Request(kind="worker", cwd=worktree, timeout=profile.max_wall_seconds, profile=profile,
+                      prompt=prompt, output_model=output_model.__name__, planning=planning)
+    result = await supervised(request, "worker", cancelled, on_start, recover=recover)
+    return output_model.model_validate(result["value"]), result["logs"]
+
+
+async def verify_command(argv: list[str], worktree: Path, timeout: float, command_id: str,
+                         cancelled: Callable[[], bool], on_start: Callable[[dict], None], *, recover=False):
+    from opsctl.supervisor import Request, execute as supervised
+    return await supervised(Request(kind="command", cwd=worktree, timeout=timeout, argv=argv),
+                            "verify-" + command_id, cancelled, on_start, recover=recover)

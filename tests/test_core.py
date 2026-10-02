@@ -291,13 +291,14 @@ class CoreTests(unittest.TestCase):
         if sys.platform == "win32":
             import win32api
             import win32con
+            import win32process
             try:
                 handle = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION, False, processes[0])
             except Exception as exc:
                 self.assertIn(exc.args[0], (87, 1168))
                 return  # The exited process was already reaped by Windows.
             try:
-                self.assertNotEqual(259, win32api.GetExitCodeProcess(handle))
+                self.assertNotEqual(259, win32process.GetExitCodeProcess(handle))
             finally:
                 handle.Close()
         else:

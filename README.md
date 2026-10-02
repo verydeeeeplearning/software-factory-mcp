@@ -16,7 +16,7 @@ The approved implementation plan is in [.omx/plans/software-factory-mcp-implemen
 
 This is under active implementation. macOS/container isolation, live PR acceptance, the remaining recovery cases, Council/parallelism, deployment, incidents, and evaluation gates are not claimed complete. Windows development results do not certify production isolation.
 
-Implementation is currently paused at the user's request. The latest checkpoint has 34 passing tests and one Unix-only skip. The local test engine is stopped; see [implementation progress](docs/implementation-progress.md) before resuming.
+Work resumed at the user's request. The latest checkpoint has 37 passing tests and one Unix-only skip. See [implementation progress](docs/implementation-progress.md) for current runtime handles and remaining acceptance.
 
 ## Local development
 
@@ -71,7 +71,9 @@ See [approval and publication operations](docs/runbooks/approval-and-publication
 
 ## Verification
 
-The latest suite ran 35 checks: 34 passed and one Unix-only shutdown test was skipped on Windows. It covers concurrent schema initialization, connection-only clients, registration/removal preservation, peer/operator authorization, revoked/expired/tampered approvals, durable pause, bounded retries, checkpoint recovery, process cleanup, exact-SHA CI, and encrypted restore.
+The latest suite ran 38 checks: 37 passed and one Unix-only shutdown test was skipped on Windows. It also kills the actual native observer/engine process, reconnects the same supervised Run without another attempt, and verifies coding/verification counters remain one. Model output in the pipeline crash test is an explicit test-only fixture; live model coding remains unverified.
+
+Coding and verification use per-stage controller supervisors with persistent results. [Supervisor and restart operations](docs/runbooks/supervision-and-restart.md) describe receipt validation, lease fencing, and unconfirmed-resource blockers.
 
 The live Hermes acceptance first verified the real engine owner's random ID through its MCP tool, then enqueued real plans. Real coding failures stay visible as BLOCKED/FAILED; tests and documentation do not convert a blocked edit into success.
 
