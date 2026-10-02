@@ -80,6 +80,8 @@ class GitHubConfig(StrictModel):
     installation_id: int = Field(ge=1)
     private_key_file: Path
     required_checks: list[str] = Field(default_factory=list)
+    plan_approver_ids: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list)
+    approval_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
 
 
 class Project(StrictModel):
@@ -90,13 +92,26 @@ class Project(StrictModel):
     allowed_remote: str | None = None
     allowed_paths: list[str] = Field(min_length=1)
     forbidden_paths: list[str] = Field(default_factory=lambda: [".github/**", ".env*", "deploy/**"])
+    read_only_paths: list[str] = Field(default_factory=lambda: ["AGENTS.md", "TESTING.md"])
     read_principals: list[Identifier] = Field(min_length=1)
     delegations: list[Delegation] = Field(default_factory=list)
     test_commands: list[Command] = Field(min_length=1)
+    publication_scanner: Command | None = None
     worker: WorkerProfile = Field(default_factory=WorkerProfile)
     github: GitHubConfig | None = None
 
-    @field_validator("allowed_paths", "forbidden_paths")
+    @model_validator(mode="after")
+    def registered_contract(self):
+        names = [command.id for command in self.test_commands]
+        if len(names) != len(set(names)):
+            raise ValueError("Registered test command IDs must be unique")
+        if self.github:
+            repo = f"{self.github.owner}/{self.github.repository}"
+            if self.allowed_remote not in {f"https://github.com/{repo}.git", f"git@github.com:{repo}.git"}:
+                raise ValueError("GitHub registration requires its matching allowed_remote")
+        return self
+
+    @field_validator("allowed_paths", "forbidden_paths", "read_only_paths")
     @classmethod
     def safe_paths(cls, values: list[str]) -> list[str]:
         return [relative_pattern(x) for x in values]
@@ -218,4 +233,3 @@ INPUTS = {
     "factory_evidence": EvidenceInput, "factory_cancel": CancelInput,
     "factory_resume": ResumeInput,
 }
-

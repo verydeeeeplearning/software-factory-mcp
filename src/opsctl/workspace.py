@@ -10,9 +10,10 @@ from opsctl.policy import matches
 SHA = re.compile(r"^[0-9a-f]{40,64}$")
 
 
-def git(path: Path, *args: str, timeout: float = 60) -> str:
+def git(path: Path, *args: str, timeout: float = 60, env_extra: dict | None = None) -> str:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    env.update(env_extra or {})
     command = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
                "-c", "protocol.ext.allow=never", "-c", "diff.external=", "-C", str(path), *args]
     result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)

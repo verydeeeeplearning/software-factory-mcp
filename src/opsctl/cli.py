@@ -58,6 +58,8 @@ def main(argv=None) -> None:
     registered = commands.add_parser("register")
     registered.add_argument("project_file", type=Path)
     commands.add_parser("stop")
+    commands.add_parser("pause")
+    commands.add_parser("unpause")
     backup = commands.add_parser("backup")
     backup.add_argument("destination", type=Path)
     backup.add_argument("--key-file", type=Path, required=True)
@@ -92,6 +94,8 @@ def main(argv=None) -> None:
                                        args.destination, args.key_file)
             elif args.command == "stop":
                 result = call(config, "operator_stop", {})
+            elif args.command in {"pause", "unpause"}:
+                result = call(config, "operator_" + args.command, {})
             else:
                 result = call(config, args.method, json.loads(args.arguments))
         print(json.dumps(result, ensure_ascii=False, indent=2))

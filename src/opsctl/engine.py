@@ -5,6 +5,7 @@ import os
 import platform
 import shutil
 import threading
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -17,9 +18,10 @@ from opsctl.errors import FactoryError
 from opsctl.evidence import Artifacts, SECRET_PATTERNS
 from opsctl.ipc import EngineLock, IPCServer
 from opsctl.models import INPUTS, PlanResult, Settings, TERMINAL
+from opsctl.github import GitHub
 from opsctl.policy import authorize, delegated, validate_plan
 from opsctl.state import Store
-from opsctl import workspace, worker
+from opsctl import publication, workspace, worker
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +35,7 @@ class Engine:
         self.artifacts = Artifacts(config.state_dir, self.store)
         self.stop = threading.Event()
         self.owner = uuid4().hex
+        self.last_approval_poll = 0.0
         self.projects = configuration.projects(config)
         for project in self.projects.values():
             self.store.register(project)
@@ -46,7 +49,7 @@ class Engine:
         return project
 
     def public_job(self, job: dict) -> dict:
-        return {
+        result = {
             "schema_version": "1", "project_id": job["project_id"], "job_id": job["job_id"],
             "status": job["status"], "state_version": job["version"],
             "summary": job["result"].get("summary", "Job accepted"),
@@ -54,6 +57,15 @@ class Engine:
             "result": {k: v for k, v in job["result"].items() if k != "checkpoint_repository"},
             "evidence_refs": [a["artifact_id"] for a in self.store.artifacts(job["job_id"])],
         }
+        published = self.store.publication(job["job_id"])
+        if published:
+            result["publication"] = published
+        plan = job["result"].get("plan_result")
+        if plan:
+            shared = self.store.plan_issue(plan["plan_id"], plan["plan_version"])
+            if shared:
+                result["plan_issue"] = shared
+        return result
 
     def handle(self, method: str, arguments: dict) -> dict:
         try:
@@ -65,6 +77,15 @@ class Engine:
                     if job["status"] != "CANCEL_REQUESTED":
                         self.store.cancel(job["job_id"], job["version"], "Operator stop")
                 return {"schema_version": "1", "status": "STOP_REQUESTED"}
+            if method in {"operator_pause", "operator_unpause"}:
+                if arguments:
+                    raise FactoryError("INVALID_INPUT", "Dispatch control takes no arguments")
+                self.store.pause_dispatch(method == "operator_pause")
+                if method == "operator_pause":
+                    for job in self.store.unfinished():
+                        if job["status"] != "CANCEL_REQUESTED":
+                            self.store.cancel(job["job_id"], job["version"], "Emergency dispatch pause")
+                return {"schema_version": "1", "status": "PAUSED" if self.store.dispatch_paused() else "UNPAUSED"}
             model = INPUTS.get(method)
             if model is None:
                 raise FactoryError("INVALID_INPUT", "Unknown engine method")
@@ -79,11 +100,12 @@ class Engine:
         projects = [self.project(request.project_id)] if request.project_id else [
             p for p in self.projects.values() if self.config.principal in p.read_principals]
         return {
-            "schema_version": "1", "status": "DEVELOPMENT" if self.config.development else "READY",
+            "schema_version": "1", "status": "DEVELOPMENT" if self.config.development else "BLOCKED",
             "summary": "Engine is reachable", "package_version": __version__, "platform": platform.system(),
             "engine_owner": self.owner, "project_ids": [p.project_id for p in projects],
             "disk_free_bytes": shutil.disk_usage(self.config.state_dir).free,
             "quota_status": "unknown", "production_deployment_enabled": False,
+            "dispatch_paused": self.store.dispatch_paused(),
             "platform_isolation_verified": False,
             "blockers": (["macOS isolation and deployment gates require final acceptance"] if self.config.development
                          else ["Platform acceptance record is required before production use"]),
@@ -107,13 +129,36 @@ class Engine:
         return project, plan
 
     def factory_start(self, request) -> dict:
-        project, plan = self.checked_plan(request.plan_id, request.plan_version)
-        if not delegated(project, self.config.principal, plan):
-            raise FactoryError("APPROVAL_REQUIRED", "A valid delegation or authenticated approval is required")
+        plan = self.store.plan(request.plan_id, request.plan_version)
+        project = self.project(plan["project_id"])
+        if not self.store.has_implementation(request.plan_id, request.plan_version):
+            project, plan = self.checked_plan(request.plan_id, request.plan_version)
+            self.check_approval(project, plan, cached=True)
         payload = {"plan": plan["result"], "base_sha": plan["base_sha"],
                    "config_digest": plan["config_digest"], "payload_digest": plan["payload_digest"]}
         return self.public_job(self.store.enqueue(project.project_id, self.config.principal, "implement",
             request.idempotency_key, payload, plan_id=request.plan_id, plan_version=request.plan_version))
+
+    def check_approval(self, project, plan, *, cached=False):
+        if delegated(project, self.config.principal, plan):
+            return
+        shared = self.store.plan_issue(plan["plan_id"], plan["version"])
+        if not project.github or not shared:
+            raise FactoryError("APPROVAL_REQUIRED", "A valid delegation or authenticated approval is required")
+        if cached:
+            if not self.store.plan_approved(plan):
+                raise FactoryError("APPROVAL_REQUIRED", "Authenticated plan approval has not been observed; check the plan Issue")
+            return
+        client = GitHub(project.github)
+        try:
+            approvals = client.plan_approvals(shared["issue_number"], plan["plan_id"], plan["payload_digest"],
+                set(project.github.plan_approver_ids), project.github.approval_ttl_seconds, int(plan["created_at"]),
+                self.plan_body(plan))
+            self.store.record_approvals(plan, approvals)
+        finally:
+            client.close()
+        if not approvals:
+            raise FactoryError("APPROVAL_REQUIRED", "No current authenticated plan approval was found")
 
     def factory_status(self, request) -> dict:
         self.project(request.project_id)
@@ -150,8 +195,7 @@ class Engine:
         project = self.project(job["project_id"])
         if job["kind"] == "implement":
             _, plan = self.checked_plan(job["plan_id"], job["plan_version"])
-            if not delegated(project, self.config.principal, plan):
-                raise FactoryError("APPROVAL_REQUIRED", "Approval is no longer valid")
+            self.check_approval(project, plan, cached=True)
         elif workspace.head(project) != job["payload"]["base_sha"]:
             raise FactoryError("STALE_PLAN", "Base branch changed")
         return self.public_job(self.store.resume(job["job_id"], request.expected_version,
@@ -168,6 +212,12 @@ class Engine:
                 raise FactoryError("SANDBOX_UNAVAILABLE", "Operating sandbox acceptance is required")
             if configuration.digest(project) != job["payload"]["config_digest"]:
                 raise FactoryError("STALE_PLAN", "Project configuration changed")
+            if job["kind"] == "implement":
+                _, plan = await asyncio.to_thread(self.checked_plan, job["plan_id"], job["plan_version"])
+                await asyncio.to_thread(self.check_approval, project, plan)
+                if job["task"] is None:
+                    await self.publish(job, project)
+                    return
             worktree = await asyncio.to_thread(workspace.prepare, project, self.config.state_dir,
                 run_id, job["result"].get("checkpoint_sha", job["payload"]["base_sha"]),
                 Path(job["result"]["checkpoint_repository"]) if job["result"].get("checkpoint_repository") else None)
@@ -187,36 +237,116 @@ class Engine:
                             project.allowed_paths, project.forbidden_paths),
                         "test_commands": [c.model_dump() for c in project.test_commands]}, ensure_ascii=False)
                 )
-                result, logs = await worker.execute(project.worker, worktree, prompt, PlanResult, cancelled, on_start, planning=True)
-                ref = self.artifacts.write(job["job_id"], "worker-log", logs, run_id)
-                plan_ref = self.store.save_plan(job["job_id"], generation, result,
-                    job["payload"]["base_sha"], job["payload"]["config_digest"])
-                self.store.finish_run(run_id, {"exit_code": 0, "artifact_ref": ref})
+                if job["result"].get("plan_result"):
+                    saved = job["result"]["plan_result"]
+                    result = PlanResult.model_validate(self.store.plan(saved["plan_id"], saved["plan_version"])["result"])
+                    plan_ref = {k: saved[k] for k in ("plan_id", "plan_version", "payload_digest")}
+                else:
+                    result, logs = await worker.execute(project.worker, worktree, prompt, PlanResult, cancelled, on_start, planning=True)
+                    self.artifacts.write(job["job_id"], "worker-log", logs, run_id)
+                    if any(pattern.search(result.model_dump_json()) for pattern in SECRET_PATTERNS):
+                        raise FactoryError("SECRET_DETECTED", "Plan output contains credential material")
+                    plan_ref = self.store.save_plan(job["job_id"], generation, result,
+                        job["payload"]["base_sha"], job["payload"]["config_digest"])
+                if project.github:
+                    await asyncio.to_thread(self.share_plan, project, job, plan_ref, result)
                 self.store.change(job["job_id"], "SUCCEEDED", {
                     "summary": "Plan generated", "plan_result": {**plan_ref, **result.model_dump(mode="json")},
                     "next_action": "resolve_questions" if result.questions else "review_plan_and_start"}, generation=generation)
+                self.store.finish_run(run_id, {"exit_code": 0})
             else:
                 await self.implement(job, project, worktree, cancelled, on_start)
         except FactoryError as exc:
-            self.store.finish_run(run_id, {"error_code": exc.code})
             current = self.store.job(job["job_id"])
             if current["status"] == "CANCEL_REQUESTED" or exc.code == "CANCELLED":
+                if current["status"] in {"RUNNING", "VERIFYING"}:
+                    current = self.store.cancel(job["job_id"], current["version"], "Execution cancelled")
                 if current["status"] == "CANCEL_REQUESTED":
                     self.store.change(job["job_id"], "CANCELLED", {"summary": "Run terminated"})
+                self.store.finish_run(run_id, {"error_code": exc.code})
                 return
             if current["status"] in TERMINAL:
+                self.store.finish_run(run_id, {"error_code": exc.code})
+                return
+            if exc.code == "STALE_LEASE":
+                if current["generation"] == generation and current["status"] in {"RUNNING", "VERIFYING"}:
+                    try:
+                        self.store.change(job["job_id"], "BLOCKED", {
+                            "summary": "Lease expired; reconcile the previous run before resuming",
+                            "error_code": exc.code, "next_action": "operator_review"}, expected_version=current["version"])
+                    except FactoryError:
+                        pass  # A newer state owns the decision.
+                self.store.finish_run(run_id, {"error_code": exc.code})
+                return
+            if exc.retryable:
+                self.store.retry(job["job_id"], generation, min(60, 2 ** job["attempts"]), {
+                    "summary": str(exc), "error_code": exc.code, "next_action": "wait_for_retry"})
+                self.store.finish_run(run_id, {"error_code": exc.code})
                 return
             status = ("QUOTA_PAUSED" if exc.code == "QUOTA_PAUSED" else
                       "QUARANTINED" if exc.code in {"SCOPE_VIOLATION", "SECRET_DETECTED", "EVIDENCE_MISMATCH"}
                       else "BLOCKED" if not exc.retryable else "FAILED")
             self.store.change(job["job_id"], status, {"summary": str(exc), "error_code": exc.code,
                 "next_action": "operator_review"}, generation=generation)
+            self.store.finish_run(run_id, {"error_code": exc.code})
         except Exception:
             log.exception("Engine execution failed for %s", job["job_id"])
             self.store.finish_run(run_id, {"error_code": "INTERNAL_ERROR"})
             current = self.store.job(job["job_id"])
             status = "CANCELLED" if current["status"] == "CANCEL_REQUESTED" else "FAILED"
             self.store.change(job["job_id"], status, {"summary": "Execution failed; inspect engine diagnostics"})
+
+    def share_plan(self, project, job, reference, result):
+        if self.store.plan_issue(reference["plan_id"], reference["plan_version"]):
+            return
+        self.store.fence(job["job_id"], job["generation"])
+        client = GitHub(project.github)
+        try:
+            body = self.plan_body(self.store.plan(reference["plan_id"], reference["plan_version"]))
+            issue = client.plan_issue(reference["plan_id"], reference["payload_digest"],
+                                      "Factory plan: " + result.objective[:180], body)
+            self.store.record_plan_issue(job["job_id"], job["generation"], reference["plan_id"], reference["plan_version"], issue)
+        finally:
+            client.close()
+
+    @staticmethod
+    def plan_body(plan):
+        return json.dumps({"plan_id": plan["plan_id"], "plan_version": plan["version"],
+            "payload_digest": plan["payload_digest"], "base_sha": plan["base_sha"],
+            "plan": plan["result"]}, ensure_ascii=False, indent=2)
+
+    async def publish(self, job, project):
+        self.store.change(job["job_id"], "VERIFYING", generation=job["generation"])
+        checkpoint = job["result"]
+        if not project.github:
+            self.artifacts.read(job["job_id"], checkpoint["evidence_ref"], 0)
+            await asyncio.to_thread(publication.prepare_publish, project, self.config.state_dir, job["job_id"],
+                Path(checkpoint["checkpoint_repository"]), job["payload"]["base_sha"], checkpoint["checkpoint_sha"])
+            self.store.change(job["job_id"], "SUCCEEDED", {"summary": "Local implementation verified",
+                "next_action": "review_evidence"}, generation=job["generation"])
+            self.store.finish_run(job["run_id"], {"exit_code": 0})
+            return
+        published = self.store.publication(job["job_id"])
+        if published and published["result_sha"] != checkpoint["checkpoint_sha"]:
+            raise FactoryError("EVIDENCE_MISMATCH", "Publication differs from the saved checkpoint")
+        if published is None:
+            body = json.dumps({"plan_id": job["plan_id"], "base_sha": job["payload"]["base_sha"],
+                "result_sha": checkpoint["checkpoint_sha"], "evidence_ref": checkpoint["evidence_ref"],
+                "review": "not_run", "development": self.config.development}, indent=2)
+            published = await asyncio.to_thread(publication.publish, project, self.config.state_dir, job["job_id"],
+                Path(checkpoint["checkpoint_repository"]), job["payload"]["base_sha"], checkpoint["checkpoint_sha"], body,
+                lambda: self.store.fence(job["job_id"], job["generation"]),
+                authorize=lambda: self.recheck_publication(job))
+            self.store.record_publication(job["job_id"], job["generation"], published)
+        self.artifacts.write(job["job_id"], "publication", published, job["run_id"])
+        self.store.change(job["job_id"], "SUCCEEDED", {"summary": "Verified implementation published as Draft PR",
+            "next_action": "review_pr_and_ci"}, generation=job["generation"])
+        self.store.finish_run(job["run_id"], {"exit_code": 0, "result_sha": published["result_sha"]})
+
+    def recheck_publication(self, job):
+        project, plan = self.checked_plan(job["plan_id"], job["plan_version"])
+        self.check_approval(project, plan)
+        self.store.fence(job["job_id"], job["generation"])
 
     async def implement(self, job, project, worktree, cancelled, on_start):
         task = job["task"]["payload"]
@@ -225,7 +355,7 @@ class Engine:
             "do not require shell reads when the complete snapshot is provided. Run registered tests when permitted; "
             "the controller independently reruns them. completed means the requested code edit is done; "
             "report any permission/test limitations in known_limits rather than claiming tests passed.\n") + json.dumps(
-            {"task": task, "forbidden_paths": project.forbidden_paths,
+            {"task": task, "forbidden_paths": project.forbidden_paths, "read_only_paths": project.read_only_paths,
              "repository_context": await asyncio.to_thread(workspace.context_snapshot, worktree,
                  task["allowed_paths"], project.forbidden_paths),
              "test_commands": [c.model_dump() for c in project.test_commands if c.id in task["test_command_ids"]]}, ensure_ascii=False)
@@ -234,9 +364,10 @@ class Engine:
         if not result.completed:
             raise FactoryError("WORKER_BLOCKED", "Worker did not complete the requested task")
         self.store.change(job["job_id"], "VERIFYING", generation=job["generation"])
-        result_sha = await asyncio.to_thread(workspace.commit_result, worktree, task["allowed_paths"], project.forbidden_paths)
+        write_denied = project.forbidden_paths + project.read_only_paths
+        result_sha = await asyncio.to_thread(workspace.commit_result, worktree, task["allowed_paths"], write_denied)
         paths = await asyncio.to_thread(workspace.verify_commit, worktree, job["payload"]["base_sha"],
-                                        result_sha, project.allowed_paths, project.forbidden_paths)
+                                        result_sha, project.allowed_paths, write_denied)
         from opsctl.evidence import scan_commits
         scan = await asyncio.to_thread(scan_commits, worktree, job["payload"]["base_sha"], result_sha)
         tests = []
@@ -255,18 +386,51 @@ class Engine:
                     "review": {"status": "not_run"}, "ci": {"status": "not_run"},
                     "known_limits": result.known_limits, "development": self.config.development}
         ref = self.artifacts.write(job["job_id"], "evidence", evidence, job["run_id"])
-        last = self.store.task_done(job["task"]["task_id"], job["job_id"], job["generation"], evidence)
-        self.store.finish_run(job["run_id"], {"exit_code": 0, "evidence_ref": ref})
-        self.store.change(job["job_id"], "SUCCEEDED" if last else "QUEUED", {
-            "summary": "Local implementation verified; remote publication is not yet enabled" if last else "Task verified",
-            "checkpoint_sha": result_sha, "checkpoint_repository": str(worktree), "evidence_ref": ref,
+        last = self.store.task_done(job["task"]["task_id"], job["job_id"], job["generation"], evidence, {
+            "checkpoint_sha": result_sha, "checkpoint_repository": str(worktree), "evidence_ref": ref})
+        self.store.change(job["job_id"], "SUCCEEDED" if last and not project.github else "QUEUED", {
+            "summary": "Local implementation verified" if last and not project.github else "Task verified",
             "ci": {"status": "not_run"}, "next_action": "review_evidence"}, generation=job["generation"])
+        self.store.finish_run(job["run_id"], {"exit_code": 0, "evidence_ref": ref})
+
+    def poll_ci(self):
+        for record in self.store.pending_ci(time.time() - 30):
+            try:
+                project = self.project(record["project_id"])
+            except FactoryError:
+                continue
+            if not project.github:
+                continue
+            client = GitHub(project.github)
+            try:
+                sha = record["result"]["result_sha"]
+                self.store.update_ci(record["job_id"], sha, client.ci(sha))
+            except FactoryError:
+                self.store.update_ci(record["job_id"], sha, {**record["result"]["ci"], "observer_error": "GITHUB_UNAVAILABLE"})
+                log.warning("CI observation unavailable for %s", record["job_id"])
+            finally:
+                client.close()
+
+    def poll_approvals(self):
+        if time.monotonic() - self.last_approval_poll < 30:
+            return
+        self.last_approval_poll = time.monotonic()
+        # ponytail: bounded recent-plan polling; add pagination if more than 100 plans await approval.
+        for plan in self.store.shared_plans():
+            try:
+                project = self.project(plan["project_id"])
+                if project.github and project.github.plan_approver_ids:
+                    self.check_approval(project, plan)
+            except FactoryError:
+                pass  # Failed/revoked observations never create an approval.
 
     async def loop(self):
         # A process surviving an old engine is not automatically a resumable verified run.
         for job in self.store.unfinished():
             self.store.change(job["job_id"], "BLOCKED", {"summary": "Engine restarted; previous run requires reconciliation"})
         while not self.stop.is_set():
+            await asyncio.to_thread(self.poll_approvals)
+            await asyncio.to_thread(self.poll_ci)
             limits = {p.project_id: p.worker.max_attempts for p in self.projects.values()}
             job = self.store.claim(self.owner, 30, limits)
             if job:

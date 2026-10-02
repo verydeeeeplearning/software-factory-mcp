@@ -21,6 +21,7 @@ def create(root: Path) -> Path:
     git(repo, "add", "--all")
     git(repo, "-c", "user.name=Factory Demo", "-c", "user.email=demo@localhost", "commit", "-m", "Synthetic regression fixture")
     profile = Project(project_id="demo", repository=repo.resolve(), allowed_paths=["*.py"],
+        read_only_paths=["check.py"],
         read_principals=["local-operator"],
         delegations=[Delegation(principal="local-operator", allowed_paths=["*.py"],
             expires_at=datetime.now(timezone.utc) + timedelta(days=1), max_wall_seconds=180)],
@@ -35,4 +36,3 @@ def create(root: Path) -> Path:
 
 if __name__ == "__main__":
     create(Path(".factory").resolve())
-

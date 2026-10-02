@@ -9,12 +9,12 @@ The approved implementation plan is in [.omx/plans/software-factory-mcp-implemen
 - Seven stdio MCP tools with validated inputs and structured results.
 - Authenticated local IPC: Windows Named Pipe for development and Unix socket with peer UID checks for macOS.
 - SQLite jobs, immutable plans, tasks, runs, lease generations, idempotency keys, cancellation, and durable events.
-- Official Codex CLI adapter, scoped context snapshots, private per-run Git repositories/worktrees, independent registered verification commands, and checksummed/redacted evidence.
-- GitHub App client, Draft PR reconciliation after uncertain responses, and CI checks bound to the exact result SHA. Live publication is not yet wired into the execution pipeline.
+- Official Codex and Claude Code CLI adapters, scoped context snapshots, private per-run Git repositories/worktrees, protected verification files, and checksummed/redacted evidence.
+- GitHub plan Issues, authenticated numeric-actor approvals with expiry, controller-only publication, Draft PR reconciliation after uncertain responses, and CI checks bound to the exact result SHA. These remote paths have deterministic tests; live GitHub acceptance remains pending.
 - Authenticated encrypted backups containing SQLite snapshots, artifacts, and unpushed commits; restore requires an empty destination.
 - Hermes configuration insertion that preserves other existing values and comments, with a backup and conflict checks.
 
-This is under active implementation. macOS/container isolation, live PR publication, the remaining recovery cases, Council/parallelism, deployment, incidents, and evaluation gates are not claimed complete. Windows development results do not certify production isolation.
+This is under active implementation. macOS/container isolation, live PR acceptance, the remaining recovery cases, Council/parallelism, deployment, incidents, and evaluation gates are not claimed complete. Windows development results do not certify production isolation.
 
 ## Local development
 
@@ -32,6 +32,8 @@ uv run opsctl doctor
 uv run python scripts/smoke_mcp.py --config .factory/settings.yaml --executable .venv/Scripts/factory-mcp.exe
 uv run opsctl stop
 ```
+
+`opsctl pause` persists an emergency dispatch pause and cancels active runs. It survives an engine restart. `opsctl unpause` permits queued work to dispatch again; it does not revive cancelled work.
 
 `scripts/create_demo.py` creates a small synthetic regression repository and registers a one-day delegation. It deliberately refuses to overwrite an existing fixture. Restart the engine after registration.
 
@@ -61,10 +63,14 @@ The Codex adapter passes a complete per-run TOML permission table, avoiding dott
 
 The installed Windows sandbox requires root read access. Windows native mode therefore remains explicitly development-only and reports `platform_isolation_verified=false`. The final Mac/container acceptance must prove that controller credentials, database, other tasks, and the host home cannot be accessed by the worker or Hermes. The adapter never requests unrestricted native access.
 
-Current built-in secret scanning covers known credential patterns and all introduced commits. A registered scanner and the publication gate must be added before live remote publishing; built-in rules alone are not presented as exhaustive secret detection.
+Current built-in secret scanning covers known credential patterns and all introduced commits. Remote publishing requires a registered `publication_scanner`; built-in rules alone are not presented as exhaustive secret detection. The controller creates a separate trusted publication clone and obtains a scoped GitHub App token only after scanning and authorization checks.
+
+See [approval and publication operations](docs/runbooks/approval-and-publication.md). Publication retries reuse verified task checkpoints and preserve task attempt counts. CI observations are stored separately from terminal Job state, so pending CI is never reported as green.
 
 ## Verification
 
-Tests include concurrent duplicate enqueue, CAS/version rejection, stale and expired lease fencing, private Git workspaces, immutable-source verification, bounded subprocess output/timeout, unchanged existing Hermes settings, exact-SHA CI, uncertain PR reconciliation, and encrypted restore of unpushed commits.
+The latest complete test run has 28 passing checks, including concurrent schema initialization, revoked/expired/tampered approvals, durable emergency pause, bounded retries, checkpoint recovery without recoding, scanner-before-token enforcement, process cleanup on persistence failure, exact-SHA CI, and encrypted restore of unpushed commits.
 
 The live Hermes acceptance first verified the real engine owner's random ID through its MCP tool, then enqueued real plans. Real coding failures stay visible as BLOCKED/FAILED; tests and documentation do not convert a blocked edit into success.
+
+The latest live Hermes smoke discovered seven tools and invoked doctor and status; its returned engine identity matched a separate IPC query. Actual Codex editing remains blocked by a Windows patch permission/path rejection, despite a successful scoped sandbox write probe. Claude subscription authentication succeeds, but inference is paused by the account's weekly limit. No coding success or live Draft PR is claimed.

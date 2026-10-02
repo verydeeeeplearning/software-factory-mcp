@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -68,6 +69,15 @@ class CoreTests(unittest.TestCase):
         backup = self.root / "backup.db"
         self.store.backup(backup)
         self.assertEqual("QUEUED", Store(backup).job(job["job_id"])["status"])
+
+    def test_concurrent_initialization_does_not_reapply_or_downgrade_schema(self):
+        path = self.root / "concurrent" / "state.db"
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            stores = list(pool.map(lambda _: Store(path), range(4)))
+        for store in stores:
+            with store.transaction() as db:
+                self.assertEqual(3, db.execute("PRAGMA user_version").fetchone()[0])
+                self.assertEqual(1, db.execute("SELECT COUNT(*) FROM runtime_control").fetchone()[0])
 
     def test_plan_and_repeated_start_share_one_job(self):
         self.enqueue()
@@ -179,6 +189,9 @@ class CoreTests(unittest.TestCase):
         plan = result["result"]["plan_result"]
         started = engine.handle("factory_start", {"plan_id": plan["plan_id"], "plan_version": 1, "idempotency_key": "start"})
         self.assertEqual("QUEUED", started["status"])
+        with patch.object(engine, "checked_plan", side_effect=AssertionError("Duplicate start must not execute again")):
+            repeated = engine.handle("factory_start", {"plan_id": plan["plan_id"], "plan_version": 1, "idempotency_key": "start"})
+        self.assertEqual(started["job_id"], repeated["job_id"])
 
     def test_multiple_tasks_use_private_checkpoints_and_real_verification(self):
         path = save_config(self.root, self.project)
@@ -197,13 +210,25 @@ class CoreTests(unittest.TestCase):
             (worktree / "example.py").write_text("def add(a,b):\n    return a+b\n")
             return worker.ImplementationResult(completed=True, summary="Fixed", known_limits=[]), {"exit_code": 0}
 
-        with patch("opsctl.worker.execute", new=coding):
+        change = engine.store.change
+        injected = []
+        def crash_window(job_id, status, *args, **kwargs):
+            if status == "SUCCEEDED" and job_id == started["job_id"] and not injected:
+                injected.append(True)
+                raise FactoryError("TRANSIENT", "Checkpoint saved but response lost", retryable=True)
+            return change(job_id, status, *args, **kwargs)
+        with patch("opsctl.worker.execute", new=coding), patch.object(engine.store, "change", new=crash_window):
             for _ in range(2):
                 run = engine.store.claim("test", 30, {"fixture": 2})
                 asyncio.run(engine.execute(run))
+        self.assertEqual("RETRY_WAIT", engine.store.job(started["job_id"])["status"])
+        with engine.store.transaction() as db:
+            db.execute("UPDATE jobs SET retry_after=0 WHERE job_id=?", (started["job_id"],))
+        with patch("opsctl.worker.execute", new=AsyncMock(side_effect=AssertionError("Verified tasks must not run again"))):
+            asyncio.run(engine.execute(engine.store.claim("test", 30, {"fixture": 2})))
         final = engine.store.job(started["job_id"])
         self.assertEqual("SUCCEEDED", final["status"])
-        self.assertEqual(2, len(final["runs"]))
+        self.assertEqual(3, len(final["runs"]))
         self.assertTrue(all(t["status"] == "SUCCEEDED" for t in final["tasks"]))
         self.assertIn("return a - b", (self.project.repository / "example.py").read_text())
 
@@ -215,6 +240,82 @@ class CoreTests(unittest.TestCase):
             self.store.change(job["job_id"], "SUCCEEDED", generation=run["generation"])
         self.assertEqual("STALE_LEASE", error.exception.code)
 
+    def test_emergency_pause_survives_reopen_and_does_not_dispatch(self):
+        self.enqueue()
+        self.store.pause_dispatch(True)
+        reopened = Store(self.store.path)
+        self.assertTrue(reopened.dispatch_paused())
+        self.assertIsNone(reopened.claim("test", 30, {"fixture": 2}))
+        reopened.pause_dispatch(False)
+        self.assertIsNotNone(reopened.claim("test", 30, {"fixture": 2}))
+
+    def test_verification_contract_cannot_be_silently_weakened(self):
+        base = workspace.head(self.project)
+        wt = workspace.prepare(self.project, self.root / "state", "RUN-readonly", base)
+        (wt / "check.py").write_text("pass\n")
+        with self.assertRaises(FactoryError) as error:
+            workspace.commit_result(wt, self.project.allowed_paths,
+                                    self.project.forbidden_paths + self.project.read_only_paths)
+        self.assertEqual("SCOPE_VIOLATION", error.exception.code)
+        proposed = plan_result().model_dump(mode="json")
+        self.project.test_commands.append(self.project.test_commands[0].model_copy(update={"id": "extra"}))
+        proposed["acceptance_criteria"][0]["command_ids"] = ["extra"]
+        with self.assertRaises(FactoryError):
+            validate_plan(self.project, {"config_digest": config.digest(self.project), "result": proposed})
+
+    def test_retry_exhaustion_and_expired_execution_do_not_break_dispatch(self):
+        job = self.enqueue()
+        first = self.store.claim("test", 30, {"fixture": 1})
+        self.store.retry(job["job_id"], first["generation"], 0, {"error_code": "TRANSIENT"})
+        self.store.finish_run(first["run_id"], {"error_code": "TRANSIENT"})
+        self.assertIsNone(self.store.claim("test", 30, {"fixture": 1}))
+        self.assertEqual("FAILED", self.store.job(job["job_id"])["status"])
+        engine = Engine(config.settings(save_config(self.root, self.project)))
+        engine.handle("factory_plan", {"project_id": "fixture", "objective": "Fix", "request_id": "expired"})
+        late = engine.store.claim("test", 0.01, {"fixture": 2})
+        time.sleep(0.02)
+        with patch("opsctl.worker.execute", new=AsyncMock(return_value=(plan_result(), {"exit_code": 0}))):
+            asyncio.run(engine.execute(late))
+        self.assertEqual("BLOCKED", engine.store.job(late["job_id"])["status"])
+
+    def test_supervisor_cleans_up_when_start_callback_fails(self):
+        processes = []
+        def fail(identity):
+            processes.append(identity["pid"])
+            raise RuntimeError("injected state persistence failure")
+        async def check():
+            with self.assertRaises(RuntimeError):
+                await worker.run_command([sys.executable, "-c", "import time;time.sleep(30)"], self.root, 5, lambda: False, on_start=fail)
+        asyncio.run(check())
+        if sys.platform == "win32":
+            import win32api
+            import win32con
+            try:
+                handle = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION, False, processes[0])
+            except Exception as exc:
+                self.assertIn(exc.args[0], (87, 1168))
+                return  # The exited process was already reaped by Windows.
+            try:
+                self.assertNotEqual(259, win32api.GetExitCodeProcess(handle))
+            finally:
+                handle.Close()
+        else:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(processes[0], 0)
+
+
+
+    def test_plan_credentials_are_quarantined_before_persistence_or_publication(self):
+        engine = Engine(config.settings(save_config(self.root, self.project)))
+        engine.handle("factory_plan", {"project_id": "fixture", "objective": "Fix", "request_id": "secret-plan"})
+        result = plan_result()
+        result.objective = "sk-" + "factoryfake" * 5
+        job = engine.store.claim("test", 30, {"fixture": 2})
+        with patch("opsctl.worker.execute", new=AsyncMock(return_value=(result, {"exit_code": 0}))):
+            asyncio.run(engine.execute(job))
+        self.assertEqual("QUARANTINED", engine.store.job(job["job_id"])["status"])
+        with engine.store.transaction() as db:
+            self.assertEqual(0, db.execute("SELECT COUNT(*) FROM plans").fetchone()[0])
 
 
 if __name__ == "__main__":

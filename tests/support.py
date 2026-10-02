@@ -19,6 +19,7 @@ def fixture(root: Path) -> Project:
     git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "-m", "fixture")
     return Project(
         project_id="fixture", repository=repo, allowed_paths=["*.py"],
+        read_only_paths=["check.py"],
         read_principals=["local-operator"],
         delegations=[Delegation(principal="local-operator", allowed_paths=["*.py"],
                                 expires_at=datetime.now(timezone.utc) + timedelta(days=1))],
@@ -44,4 +45,3 @@ def save_config(root: Path, project: Project) -> Path:
         "principal": "local-operator", "projects": [str(project_file)], "development": True,
         "poll_seconds": 0.1}), encoding="utf-8")
     return config
-

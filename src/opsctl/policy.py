@@ -33,6 +33,10 @@ def validate_plan(project: Project, plan: dict) -> None:
     for criterion in result["acceptance_criteria"]:
         if not set(criterion["command_ids"]) <= commands:
             raise FactoryError("INVALID_INPUT", "Criterion includes an unregistered test command")
+    executed = {name for task in result["tasks"] for name in task["test_command_ids"]}
+    required = {name for item in result["acceptance_criteria"] for name in item["command_ids"]}
+    if not required <= executed:
+        raise FactoryError("INVALID_INPUT", "Plan does not execute all acceptance-criterion commands")
 
 
 def delegated(project: Project, principal: str, plan: dict) -> bool:
@@ -46,4 +50,3 @@ def delegated(project: Project, principal: str, plan: dict) -> bool:
         and project.worker.max_wall_seconds <= d.max_wall_seconds
         for d in project.delegations
     )
-

@@ -1,5 +1,6 @@
 """Controller-only GitHub App authentication and idempotent shared records."""
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -98,21 +99,35 @@ class GitHub:
         marker = self.marker("plan", plan_id, digest)
         for issue in self.list_pages(f"{self.repository_path}/issues", params={"state": "all"}):
             if marker in (issue.get("body") or "") and "pull_request" not in issue:
+                if issue["body"] != body + "\n\n" + marker:
+                    raise FactoryError("EVIDENCE_MISMATCH", "Shared plan content was changed")
                 return issue
         return self.request("POST", f"{self.repository_path}/issues", data={"title": title[:200], "body": body + "\n\n" + marker})
 
-    def approved_actors(self, issue_number: int, digest: str, allowed_actor_ids: set[int]) -> set[int]:
+    def plan_approvals(self, issue_number: int, plan_id: str, digest: str,
+                       allowed_actor_ids: set[int], ttl_seconds: int, not_before: float,
+                       expected_body: str) -> list[dict]:
         issue = self.request("GET", f"{self.repository_path}/issues/{issue_number}")
-        if f":{digest} -->" not in (issue.get("body") or ""):
-            return set()
-        actors = set()
+        if (issue.get("state") != "open"
+                or issue.get("body") != expected_body + "\n\n" + self.marker("plan", plan_id, digest)):
+            return []
+        approvals = []
+        now = datetime.now(timezone.utc).timestamp()
         for comment in self.list_pages(f"{self.repository_path}/issues/{issue_number}/comments"):
             user = comment.get("user") or {}
             actor_id = user.get("id")
             if (user.get("type") == "User" and actor_id in allowed_actor_ids
                     and (comment.get("body") or "").strip() == f"/factory-approve {digest}"):
-                actors.add(actor_id)
-        return actors
+                try:
+                    created = datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00")).timestamp()
+                    updated = datetime.fromisoformat(comment["updated_at"].replace("Z", "+00:00")).timestamp()
+                except (KeyError, ValueError, TypeError):
+                    continue
+                # Edits cannot create a fresh approval with an old actor/timestamp.
+                if created == updated and not_before <= created <= now < created + ttl_seconds:
+                    approvals.append({"actor_id": actor_id, "expires_at": created + ttl_seconds,
+                                      "source_ref": comment["html_url"]})
+        return approvals
 
     def draft_pr(self, job_id: str, result_sha: str, branch: str, base: str, title: str, body: str) -> dict:
         if not branch.startswith("factory/") or not SHA.fullmatch(result_sha):

@@ -4,10 +4,10 @@ __pycache__/
 *.egg-info/
 dist/
 .factory/
+acceptance-local/
 .web/
 .omx/state/
 .omx/logs/
 .env
 *.pem
 *.key
-

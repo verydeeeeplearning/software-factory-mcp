@@ -29,6 +29,9 @@ def executable_prefix(executable: str) -> list[str]:
         raise FactoryError("AUTH_REQUIRED", "Registered coding CLI is not installed")
     path = Path(found)
     if os.name == "nt" and path.suffix.lower() in {".cmd", ".ps1", ".bat"}:
+        native_claude = path.parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+        if path.stem.lower() == "claude" and native_claude.is_file():
+            return [str(native_claude)]
         package = {"codex": "@openai/codex/bin/codex.js", "claude": "@anthropic-ai/claude-code/cli.js"}.get(path.stem)
         script = path.parent / "node_modules" / package if package else None
         if script is None or not script.is_file():
@@ -125,9 +128,6 @@ async def run_command(argv: list[str], cwd: Path, timeout: float, cancelled: Cal
         except Exception as exc:
             await terminate(proc)
             raise FactoryError("PROCESS_ISOLATION_FAILED", "Cannot supervise the worker process tree") from exc
-    if on_start:
-        on_start({"pid": proc.pid, "started_at": time.time(), "kind": "native"})
-
     async def drain(stream):
         data = bytearray()
         while chunk := await stream.read(8192):
@@ -138,13 +138,19 @@ async def run_command(argv: list[str], cwd: Path, timeout: float, cancelled: Cal
 
     stdout_task = asyncio.create_task(drain(proc.stdout))
     stderr_task = asyncio.create_task(drain(proc.stderr))
-    if stdin is not None:
-        proc.stdin.write(stdin.encode())
-        await proc.stdin.drain()
-    proc.stdin.close()
     started = time.monotonic()
     error = None
     try:
+        if on_start:
+            on_start({"pid": proc.pid, "started_at": time.time(), "kind": "native"})
+        if stdin is not None:
+            proc.stdin.write(stdin.encode())
+            try:
+                await asyncio.wait_for(proc.stdin.drain(), timeout)
+            except asyncio.TimeoutError:
+                error = "TIMEOUT"
+                await terminate(proc)
+        proc.stdin.close()
         while proc.returncode is None:
             if cancelled():
                 error = "CANCELLED"
@@ -203,8 +209,36 @@ async def execute(profile: WorkerProfile, worktree: Path, prompt: str,
     run_dir = worktree.parent
     schema_file, output_file = run_dir / "response.schema.json", run_dir / "response.json"
     schema_file.write_text(json.dumps(strict_schema(output_model)), encoding="utf-8")
-    if profile.provider != "codex":
-        raise FactoryError("WORKER_UNAVAILABLE", "Claude adapter has not been enabled yet")
+    if profile.provider == "claude":
+        prefix = executable_prefix(profile.executable)
+        auth = await run_command(prefix + ["auth", "status", "--json"], worktree, 15, cancelled)
+        try:
+            auth_data = json.loads(auth["stdout"])
+        except ValueError as exc:
+            raise FactoryError("AUTH_REQUIRED", "Cannot verify Claude subscription authentication") from exc
+        if auth_data.get("authMethod") != "claude.ai" or not auth_data.get("loggedIn"):
+            raise FactoryError("FORBIDDEN_ROUTE", "Official Claude subscription sign-in is required")
+        tools = "Read,Glob,Grep" if planning else "Read,Glob,Grep,Edit,Write"
+        allowed = "Read(./**),Glob,Grep" if planning else "Read(./**),Glob,Grep,Edit(./**),Write(./**)"
+        args = prefix + ["-p", "--output-format", "json", "--json-schema", json.dumps(strict_schema(output_model)),
+            "--restricted", "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+            "--permission-mode", "dontAsk", "--permission-prompts", "none",
+            "--tools", tools, "--allowedTools", allowed, "--no-session-persistence"]
+        if profile.model:
+            args += ["--model", profile.model]
+        result = await run_command(args, worktree, profile.max_wall_seconds, cancelled,
+                                   stdin=prompt, on_start=on_start)
+        code = classify(result)
+        if code != "OK":
+            raise FactoryError(code, "Claude Code did not complete successfully", retryable=code in {"TIMEOUT", "WORKER_FAILED"})
+        try:
+            response = json.loads(result["stdout"])
+            if response.get("is_error"):
+                raise FactoryError("WORKER_FAILED", "Claude Code reported an execution error")
+            model = output_model.model_validate(response["structured_output"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise FactoryError("INVALID_WORKER_OUTPUT", "Claude output does not match the registered schema") from exc
+        return model, result
     # Pass path-bearing tables as one TOML value: dotted -c keys can misparse dots in paths.
     workspace_key = json.dumps(worktree.as_posix())
     git_key = json.dumps((run_dir / "repo" / ".git").as_posix())
@@ -224,8 +258,10 @@ async def execute(profile: WorkerProfile, worktree: Path, prompt: str,
     if profile.model:
         args += ["--model", profile.model]
     args += ["-"]
+    child_env = environment()
+    child_env["CODEX_PERMISSION_PROFILE"] = ":read-only" if planning else ":workspace"
     result = await run_command(args, worktree, profile.max_wall_seconds, cancelled,
-                               stdin=prompt, on_start=on_start)
+                               stdin=prompt, on_start=on_start, env=child_env)
     code = classify(result)
     if code != "OK":
         raise FactoryError(code, "Coding CLI did not complete successfully", retryable=code in {"TIMEOUT", "WORKER_FAILED"})

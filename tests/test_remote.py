@@ -1,4 +1,5 @@
 import tempfile
+import copy
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -80,3 +81,34 @@ class RemoteTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_plan_approval_is_bound_to_actor_digest_and_expiry(self):
+        digest = "a" * 64
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        comment = {"user": {"id": 7, "type": "User"}, "body": f"/factory-approve {digest}",
+                   "created_at": now.isoformat(), "updated_at": now.isoformat(), "html_url": "https://github.com/fixture/example/issues/1#issuecomment-1"}
+        state = {"body": "Immutable plan\n\n" + GitHub.marker("plan", "PLAN-one", digest), "comment": comment}
+
+        def handle(request):
+            if "access_tokens" in request.url.path:
+                return httpx.Response(201, json=self.token())
+            if request.url.path.endswith("/comments"):
+                return httpx.Response(200, json=[state["comment"]])
+            return httpx.Response(200, json={"state": "open", "body": state["body"]})
+
+        client = GitHub(self.cfg, transport=httpx.MockTransport(handle))
+        try:
+            def approved():
+                return client.plan_approvals(1, "PLAN-one", digest, {7}, 60, now.timestamp() - 1000, "Immutable plan")
+            self.assertEqual(7, approved()[0]["actor_id"])
+            for changes in ({"user": {"id": 8, "type": "User"}}, {"user": {"id": 7, "type": "Bot"}},
+                            {"updated_at": (now + timedelta(seconds=1)).isoformat()},
+                            {"created_at": (now - timedelta(minutes=2)).isoformat(), "updated_at": (now - timedelta(minutes=2)).isoformat()}):
+                state["comment"] = {**copy.deepcopy(comment), **changes}
+                self.assertEqual([], approved())
+            state["comment"] = comment
+            state["body"] = GitHub.marker("plan", "PLAN-other", digest)
+            self.assertEqual([], approved())
+            state["body"] = "Altered plan\n\n" + GitHub.marker("plan", "PLAN-one", digest)
+            self.assertEqual([], approved())
+        finally:
+            client.close()

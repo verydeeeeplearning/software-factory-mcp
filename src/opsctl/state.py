@@ -12,11 +12,11 @@ from opsctl.errors import FactoryError
 from opsctl.models import PlanResult, Project, TERMINAL
 
 TRANSITIONS = {
-    "QUEUED": {"RUNNING", "CANCELLED", "BLOCKED"},
+    "QUEUED": {"RUNNING", "CANCELLED", "BLOCKED", "FAILED"},
     "RUNNING": {"VERIFYING", "SUCCEEDED", "RETRY_WAIT", "QUOTA_PAUSED", "BLOCKED",
                 "QUARANTINED", "CANCEL_REQUESTED", "FAILED"},
-    "VERIFYING": {"SUCCEEDED", "QUEUED", "BLOCKED", "QUARANTINED", "CANCEL_REQUESTED", "FAILED"},
-    "RETRY_WAIT": {"QUEUED", "RUNNING", "CANCELLED", "BLOCKED"},
+    "VERIFYING": {"SUCCEEDED", "QUEUED", "RETRY_WAIT", "QUOTA_PAUSED", "BLOCKED", "QUARANTINED", "CANCEL_REQUESTED", "FAILED"},
+    "RETRY_WAIT": {"QUEUED", "RUNNING", "CANCELLED", "BLOCKED", "FAILED"},
     "QUOTA_PAUSED": {"QUEUED", "CANCELLED"},
     "BLOCKED": {"QUEUED", "CANCELLED"},
     "QUARANTINED": {"CANCELLED"},
@@ -47,11 +47,33 @@ class Store:
         with closing(self.connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, 2, 3):
                 raise FactoryError("SCHEMA_MISMATCH", "Database requires a different package version")
-            if version == 0:
-                schema = files("opsctl").joinpath("migrations/001_initial.sql").read_text(encoding="utf-8")
-                db.executescript("BEGIN IMMEDIATE;\n" + schema + "\nCOMMIT;")
+            for target, name in ((1, "001_initial.sql"), (2, "002_runtime_control.sql"), (3, "003_shared_records.sql")):
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version >= target:
+                    continue
+                before = path.with_name(path.name + f".before-v{target}")
+                if version and not before.exists():
+                    with closing(sqlite3.connect(before)) as snapshot:
+                        db.backup(snapshot)
+                schema = files("opsctl").joinpath("migrations/" + name).read_text(encoding="utf-8")
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    # Recheck under the write lock: another process may already have migrated.
+                    if db.execute("PRAGMA user_version").fetchone()[0] < target:
+                        statement = ""
+                        for line in schema.splitlines(keepends=True):
+                            statement += line
+                            if sqlite3.complete_statement(statement):
+                                db.execute(statement)
+                                statement = ""
+                        if statement.strip():
+                            raise FactoryError("SCHEMA_MISMATCH", "Migration has an incomplete SQL statement")
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
 
     def connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
@@ -163,10 +185,18 @@ class Store:
             plan_id = identifier("PLAN")
             payload_digest = digest({"result": result.model_dump(mode="json"),
                                      "base_sha": base_sha, "config_digest": config_digest})
+            saved = job["result"].get("plan_result")
+            if saved:
+                if saved["payload_digest"] != payload_digest:
+                    raise FactoryError("EVIDENCE_MISMATCH", "A saved immutable plan cannot be replaced")
+                return {k: saved[k] for k in ("plan_id", "plan_version", "payload_digest")}
             db.execute("INSERT INTO plans VALUES(?,?,?,?,?,?,?,?)",
                        (plan_id, 1, job["project_id"], base_sha, config_digest, payload_digest,
                         result.model_dump_json(), time.time()))
-            return {"plan_id": plan_id, "plan_version": 1, "payload_digest": payload_digest}
+            reference = {"plan_id": plan_id, "plan_version": 1, "payload_digest": payload_digest}
+            merged = {**job["result"], "plan_result": {**reference, **result.model_dump(mode="json")}}
+            db.execute("UPDATE jobs SET result_json=? WHERE job_id=?", (encode(merged), job_id))
+            return reference
 
     def plan(self, plan_id: str, version: int) -> dict:
         with closing(self.connect()) as db:
@@ -175,17 +205,24 @@ class Store:
                 raise FactoryError("NOT_FOUND", "Plan was not found")
             return row_data(row)
 
+    def has_implementation(self, plan_id: str, version: int) -> bool:
+        with closing(self.connect()) as db:
+            return db.execute("SELECT 1 FROM jobs WHERE plan_id=? AND plan_version=? AND kind='implement'",
+                              (plan_id, version)).fetchone() is not None
+
     @staticmethod
     def _fence(db: sqlite3.Connection, job: dict, generation: int) -> None:
-        lease = db.execute("SELECT lease_until FROM runs WHERE job_id=? AND generation=?",
+        lease = db.execute("SELECT lease_until,ended_at FROM runs WHERE job_id=? AND generation=?",
                            (job["job_id"], generation)).fetchone()
         if (job["generation"] != generation or job["status"] not in {"RUNNING", "VERIFYING"}
-                or lease is None or lease[0] <= time.time()):
+                or lease is None or lease[0] <= time.time() or lease[1] is not None):
             raise FactoryError("STALE_LEASE", "Run no longer owns this job")
 
     def claim(self, owner: str, lease_seconds: float, max_attempts: dict[str, int]) -> dict | None:
         now = time.time()
         with self.transaction() as db:
+            if json.loads(db.execute("SELECT value_json FROM runtime_control WHERE key='dispatch_paused'").fetchone()[0]):
+                return None
             row = db.execute(
                 "SELECT * FROM jobs WHERE status='QUEUED' OR (status='RETRY_WAIT' AND retry_after<=?) "
                 "ORDER BY created_at LIMIT 1", (now,),
@@ -193,17 +230,7 @@ class Store:
             if row is None:
                 return None
             job = row_data(row)
-            task = None
-            if job["kind"] == "implement":
-                tasks = [row_data(x) for x in db.execute("SELECT * FROM tasks WHERE job_id=? ORDER BY rowid", (job["job_id"],))]
-                done = {x["name"] for x in tasks if x["status"] == "SUCCEEDED"}
-                ready = [x for x in tasks if x["status"] != "SUCCEEDED" and set(x["payload"]["dependencies"]) <= done]
-                if not ready:
-                    raise FactoryError("INVALID_STATE", "No runnable task remains")
-                task = ready[0]
-                attempts = db.execute("SELECT COUNT(*) FROM runs WHERE task_id=?", (task["task_id"],)).fetchone()[0]
-            else:
-                attempts = job["attempts"]
+            task, attempts = self._next_task(db, job)
             if attempts >= max_attempts.get(job["project_id"], 2):
                 self._change(db, job, "FAILED", {"error_code": "ATTEMPT_LIMIT"})
                 return None
@@ -221,6 +248,20 @@ class Store:
             result.update(run_id=run_id, task=task)
             self._event(db, result, "RUNNING", {"run_id": run_id})
             return result
+
+    @staticmethod
+    def _next_task(db: sqlite3.Connection, job: dict) -> tuple[dict | None, int]:
+        if job["kind"] != "implement":
+            return None, job["attempts"]
+        tasks = [row_data(x) for x in db.execute("SELECT * FROM tasks WHERE job_id=? ORDER BY rowid", (job["job_id"],))]
+        done = {x["name"] for x in tasks if x["status"] == "SUCCEEDED"}
+        ready = [x for x in tasks if x["status"] != "SUCCEEDED" and set(x["payload"]["dependencies"]) <= done]
+        if ready:
+            task = ready[0]
+            return task, db.execute("SELECT COUNT(*) FROM runs WHERE task_id=?", (task["task_id"],)).fetchone()[0]
+        if any(x["status"] != "SUCCEEDED" for x in tasks):
+            raise FactoryError("INVALID_STATE", "No runnable task remains")
+        return None, db.execute("SELECT COUNT(*) FROM runs WHERE job_id=? AND task_id IS NULL", (job["job_id"],)).fetchone()[0]
 
     def heartbeat(self, job_id: str, generation: int, lease_seconds: float) -> None:
         with self.transaction() as db:
@@ -259,11 +300,14 @@ class Store:
             db.execute("UPDATE runs SET result_json=?,ended_at=? WHERE run_id=? AND ended_at IS NULL",
                        (encode(result), time.time(), run_id))
 
-    def task_done(self, task_id: str, job_id: str, generation: int, result: dict) -> bool:
+    def task_done(self, task_id: str, job_id: str, generation: int, result: dict, checkpoint: dict) -> bool:
         with self.transaction() as db:
-            self._fence(db, self._job(db, job_id), generation)
+            job = self._job(db, job_id)
+            self._fence(db, job, generation)
             db.execute("UPDATE tasks SET status='SUCCEEDED',result_json=? WHERE task_id=? AND job_id=?",
                        (encode(result), task_id, job_id))
+            db.execute("UPDATE jobs SET result_json=?,version=version+1,updated_at=? WHERE job_id=?",
+                       (encode({**job["result"], **checkpoint}), time.time(), job_id))
             return db.execute("SELECT COUNT(*) FROM tasks WHERE job_id=? AND status!='SUCCEEDED'", (job_id,)).fetchone()[0] == 0
 
     def cancel(self, job_id: str, version: int, reason: str) -> dict:
@@ -289,8 +333,7 @@ class Store:
                 return job
             if version != job["version"]:
                 raise FactoryError("STALE_VERSION", "Job state version has changed")
-            latest = db.execute("SELECT task_id,attempt FROM runs WHERE job_id=? ORDER BY generation DESC LIMIT 1", (job_id,)).fetchone()
-            attempts = latest["attempt"] if latest else job["attempts"]
+            _, attempts = self._next_task(db, job)
             if attempts >= max_attempts:
                 raise FactoryError("ATTEMPT_LIMIT", "Run attempt limit is exhausted")
             if job["status"] not in {"BLOCKED", "QUOTA_PAUSED", "RETRY_WAIT"}:
@@ -336,3 +379,81 @@ class Store:
     def unfinished(self) -> list[dict]:
         with closing(self.connect()) as db:
             return [row_data(x) for x in db.execute("SELECT * FROM jobs WHERE status IN ('RUNNING','VERIFYING','CANCEL_REQUESTED')")]
+
+    def pause_dispatch(self, paused: bool) -> None:
+        with self.transaction() as db:
+            db.execute("UPDATE runtime_control SET value_json=?,updated_at=? WHERE key='dispatch_paused'",
+                       (encode(paused), time.time()))
+
+    def dispatch_paused(self) -> bool:
+        with closing(self.connect()) as db:
+            return json.loads(db.execute("SELECT value_json FROM runtime_control WHERE key='dispatch_paused'").fetchone()[0])
+
+    def fence(self, job_id: str, generation: int) -> None:
+        with self.transaction() as db:
+            if json.loads(db.execute("SELECT value_json FROM runtime_control WHERE key='dispatch_paused'").fetchone()[0]):
+                raise FactoryError("CANCELLED", "Dispatch is paused")
+            self._fence(db, self._job(db, job_id), generation)
+
+    def record_plan_issue(self, job_id: str, generation: int, plan_id: str, version: int, issue: dict) -> None:
+        with self.transaction() as db:
+            self._fence(db, self._job(db, job_id), generation)
+            db.execute("INSERT OR IGNORE INTO plan_records VALUES(?,?,?,?)",
+                       (plan_id, version, issue["number"], issue["html_url"]))
+
+    def plan_issue(self, plan_id: str, version: int) -> dict | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT * FROM plan_records WHERE plan_id=? AND plan_version=?", (plan_id, version)).fetchone()
+            return dict(row) if row else None
+
+    def record_approvals(self, plan: dict, approvals: list[dict]) -> None:
+        with self.transaction() as db:
+            db.execute("DELETE FROM approvals WHERE plan_id=? AND plan_version=?", (plan["plan_id"], plan["version"]))
+            for approval in approvals:
+                db.execute("INSERT INTO approvals VALUES(?,?,?,?,?,?,?,?,?)", (
+                    identifier("APPROVAL"), plan["plan_id"], plan["version"], str(approval["actor_id"]),
+                    "plan-operator", plan["payload_digest"], approval["expires_at"], approval["source_ref"], time.time()))
+
+    def shared_plans(self) -> list[dict]:
+        with closing(self.connect()) as db:
+            return [row_data(row) for row in db.execute(
+                "SELECT p.*,r.issue_number FROM plans p JOIN plan_records r "
+                "ON p.plan_id=r.plan_id AND p.version=r.plan_version "
+                "WHERE NOT EXISTS(SELECT 1 FROM jobs j WHERE j.plan_id=p.plan_id "
+                "AND j.plan_version=p.version AND j.kind='implement') ORDER BY p.created_at DESC LIMIT 100")]
+
+    def plan_approved(self, plan: dict) -> bool:
+        with closing(self.connect()) as db:
+            return db.execute("SELECT 1 FROM approvals WHERE plan_id=? AND plan_version=? "
+                "AND payload_digest=? AND expires_at>? AND created_at>? LIMIT 1",
+                (plan["plan_id"], plan["version"], plan["payload_digest"], time.time(), time.time() - 60)).fetchone() is not None
+
+    def publication(self, job_id: str) -> dict | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT result_json FROM publications WHERE job_id=?", (job_id,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def record_publication(self, job_id: str, generation: int, result: dict) -> None:
+        with self.transaction() as db:
+            self._fence(db, self._job(db, job_id), generation)
+            db.execute("INSERT INTO publications VALUES(?,?,?) ON CONFLICT(job_id) DO NOTHING",
+                       (job_id, encode(result), time.time()))
+            stored = json.loads(db.execute("SELECT result_json FROM publications WHERE job_id=?", (job_id,)).fetchone()[0])
+            if any(stored.get(k) != result.get(k) for k in ("result_sha", "pr_number", "pr_url")):
+                raise FactoryError("EVIDENCE_MISMATCH", "Publication record differs from the verified result")
+
+    def pending_ci(self, before: float) -> list[dict]:
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT p.*,j.project_id FROM publications p JOIN jobs j USING(job_id) WHERE p.updated_at<?", (before,))
+            return [record for row in rows if (record := row_data(row))["result"]["ci"]["status"] == "pending"]
+
+    def update_ci(self, job_id: str, result_sha: str, ci: dict) -> None:
+        with self.transaction() as db:
+            row = db.execute("SELECT result_json FROM publications WHERE job_id=?", (job_id,)).fetchone()
+            if row is None or ci.get("result_sha") != result_sha:
+                raise FactoryError("EVIDENCE_MISMATCH", "CI update does not match the published commit")
+            result = json.loads(row[0])
+            if result["result_sha"] != result_sha:
+                raise FactoryError("EVIDENCE_MISMATCH", "CI update does not match the published commit")
+            result["ci"] = ci
+            db.execute("UPDATE publications SET result_json=?,updated_at=? WHERE job_id=?", (encode(result), time.time(), job_id))
