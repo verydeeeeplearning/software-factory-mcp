@@ -69,6 +69,8 @@ class Engine:
             shared = self.store.plan_issue(plan["plan_id"], plan["plan_version"])
             if shared:
                 result["plan_issue"] = shared
+        result["external_operations"] = [{"operation_id": op["operation_id"], "kind": op["method"].split(":")[1],
+            "status": op["status"], **op["result"]} for op in self.store.external_operations(job["job_id"])]
         return result
 
     def handle(self, method: str, arguments: dict) -> dict:
@@ -340,7 +342,8 @@ class Engine:
             "plan": plan["result"]}, ensure_ascii=False, indent=2)
 
     async def publish(self, job, project):
-        self.store.change(job["job_id"], "VERIFYING", generation=job["generation"])
+        if self.store.job(job["job_id"])["status"] != "VERIFYING":
+            self.store.change(job["job_id"], "VERIFYING", generation=job["generation"])
         checkpoint = job["result"]
         if not project.github:
             self.artifacts.read(job["job_id"], checkpoint["evidence_ref"], 0)
@@ -360,8 +363,10 @@ class Engine:
             published = await asyncio.to_thread(publication.publish, project, self.config.state_dir, job["job_id"],
                 Path(checkpoint["checkpoint_repository"]), job["payload"]["base_sha"], checkpoint["checkpoint_sha"], body,
                 lambda: self.store.fence(job["job_id"], job["generation"]),
-                authorize=lambda: self.recheck_publication(job))
+                authorize=lambda: self.recheck_publication(job), store=self.store,
+                generation=job["generation"], run_id=job["run_id"])
             self.store.record_publication(job["job_id"], job["generation"], published)
+            self.store.update_ci(job["job_id"], published["result_sha"], published["ci"])
         self.artifacts.write(job["job_id"], "publication", published, job["run_id"])
         self.store.change(job["job_id"], "SUCCEEDED", {"summary": "Verified implementation published as Draft PR",
             "next_action": "review_pr_and_ci"}, generation=job["generation"])
@@ -428,6 +433,9 @@ class Engine:
                 continue
             if not project.github:
                 continue
+            manifest = self.store.job(record["job_id"])["payload"]
+            if configuration.digest(project) != manifest.get("config_digest"):
+                continue  # Changed required checks cannot silently validate an older manifest.
             client = GitHub(project.github)
             try:
                 sha = record["result"]["result_sha"]
@@ -437,6 +445,34 @@ class Engine:
                 log.warning("CI observation unavailable for %s", record["job_id"])
             finally:
                 client.close()
+
+    def poll_external(self):
+        # Reconciliation is read-only and may record results after a Job was cancelled.
+        for operation in self.store.pending_external(time.time() - 30):
+            client = None
+            try:
+                project = self.project(operation["project_id"])
+                if not project.github:
+                    continue
+                intent = operation["result"]["intent"]
+                expected = f"https://github.com/{project.github.owner}/{project.github.repository}.git"
+                if expected != intent["remote"]:
+                    continue
+                client = GitHub(project.github)
+                if operation["method"] == "external:push":
+                    if client.optional_head(intent["branch"]) == intent["result_sha"]:
+                        self.store.external_observed(operation["operation_id"], {"branch": intent["branch"], "result_sha": intent["result_sha"]})
+                else:
+                    pr = client.find_pr(operation["job_id"], intent["result_sha"], intent["branch"], project.base_branch)
+                    if pr:
+                        self.store.external_observed(operation["operation_id"], {"branch": intent["branch"],
+                            "result_sha": intent["result_sha"], "pr_number": pr["number"], "pr_url": pr["html_url"]})
+            except FactoryError:
+                log.warning("Remote observation unavailable for %s", operation["operation_id"])
+            finally:
+                if client:
+                    client.close()
+                self.store.external_checked(operation["operation_id"])
 
     def poll_approvals(self):
         if time.monotonic() - self.last_approval_poll < 30:
@@ -471,6 +507,7 @@ class Engine:
             self.store.change(job["job_id"], "BLOCKED", {"summary": "Engine restarted; previous run requires reconciliation"})
         while not self.stop.is_set():
             await asyncio.to_thread(self.poll_approvals)
+            await asyncio.to_thread(self.poll_external)
             await asyncio.to_thread(self.poll_ci)
             if self.stop.is_set():
                 break

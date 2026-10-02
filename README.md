@@ -16,7 +16,7 @@ The approved implementation plan is in [.omx/plans/software-factory-mcp-implemen
 
 This is under active implementation. macOS/container isolation, live PR acceptance, the remaining recovery cases, Council/parallelism, deployment, incidents, and evaluation gates are not claimed complete. Windows development results do not certify production isolation.
 
-Work resumed at the user's request. The latest checkpoint has 37 passing tests and one Unix-only skip. See [implementation progress](docs/implementation-progress.md) for current runtime handles and remaining acceptance.
+Work continues at the user's request. The latest checkpoint has 39 passing tests and one Unix-only skip. See [implementation progress](docs/implementation-progress.md) for current runtime handles and remaining acceptance.
 
 ## Local development
 
@@ -71,7 +71,7 @@ See [approval and publication operations](docs/runbooks/approval-and-publication
 
 ## Verification
 
-The latest suite ran 38 checks: 37 passed and one Unix-only shutdown test was skipped on Windows. It also kills the actual native observer/engine process, reconnects the same supervised Run without another attempt, and verifies coding/verification counters remain one. Model output in the pipeline crash test is an explicit test-only fixture; live model coding remains unverified.
+The latest suite ran 40 checks: 39 passed and one Unix-only shutdown test was skipped on Windows. It kills the actual native observer/engine process, reconnects the same supervised Run, and verifies counters remain one. It also injects lost push/PR responses and cancellation to verify read-only recovery without reposting. Remote state and model output in these fixtures are explicit test doubles; live coding/PR acceptance remains unverified.
 
 Coding and verification use per-stage controller supervisors with persistent results. [Supervisor and restart operations](docs/runbooks/supervision-and-restart.md) describe receipt validation, lease fencing, and unconfirmed-resource blockers.
 

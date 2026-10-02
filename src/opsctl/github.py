@@ -3,6 +3,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
+from typing import Callable
 
 import httpx
 import jwt
@@ -62,14 +63,20 @@ class GitHub:
         if not 200 <= response.status_code < 300:
             raise FactoryError("GITHUB_ERROR", f"GitHub returned HTTP {response.status_code}")
 
-    def request(self, method: str, path: str, *, params=None, data=None, refresh: bool = False):
+    def request(self, method: str, path: str, *, params=None, data=None, refresh: bool = False,
+                allow_missing: bool = False, before_send: Callable[[], None] | None = None):
         try:
+            token = self.installation_token(refresh=refresh)
+            if before_send:
+                before_send()
             response = self.http.request(method, path, params=params, json=data,
-                headers={"Authorization": f"Bearer {self.installation_token(refresh=refresh)}"})
+                headers={"Authorization": f"Bearer {token}"})
         except httpx.HTTPError as exc:
             raise FactoryError("GITHUB_UNAVAILABLE", "GitHub response is uncertain; reconcile before retry", retryable=True) from exc
         if response.status_code == 401 and not refresh:
-            return self.request(method, path, params=params, data=data, refresh=True)
+            return self.request(method, path, params=params, data=data, refresh=True, allow_missing=allow_missing, before_send=before_send)
+        if method == "GET" and allow_missing and response.status_code == 404:
+            return None
         self._check(response)
         return response.json() if response.content else None
 
@@ -86,6 +93,15 @@ class GitHub:
 
     def head(self, branch: str) -> str:
         data = self.request("GET", f"{self.repository_path}/git/ref/heads/{quote(branch, safe='')}")
+        sha = data.get("object", {}).get("sha", "")
+        if not SHA.fullmatch(sha):
+            raise FactoryError("GITHUB_ERROR", "GitHub returned an invalid commit")
+        return sha
+
+    def optional_head(self, branch: str) -> str | None:
+        data = self.request("GET", f"{self.repository_path}/git/ref/heads/{quote(branch, safe='')}", allow_missing=True)
+        if data is None:
+            return None
         sha = data.get("object", {}).get("sha", "")
         if not SHA.fullmatch(sha):
             raise FactoryError("GITHUB_ERROR", "GitHub returned an invalid commit")
@@ -129,18 +145,32 @@ class GitHub:
                                       "source_ref": comment["html_url"]})
         return approvals
 
-    def draft_pr(self, job_id: str, result_sha: str, branch: str, base: str, title: str, body: str) -> dict:
+    def draft_pr(self, job_id: str, result_sha: str, branch: str, base: str, title: str, body: str,
+                 before_create: Callable[[], None] | None = None) -> dict:
         if not branch.startswith("factory/") or not SHA.fullmatch(result_sha):
             raise FactoryError("NOT_AUTHORIZED", "Only verified automation branches can be published")
+        found = self.find_pr(job_id, result_sha, branch, base)
+        if found:
+            return found
         marker = self.marker("pr", job_id, result_sha)
-        existing = self.list_pages(f"{self.repository_path}/pulls", params={"state": "all", "head": f"{self.config.owner}:{branch}"})
-        for pr in existing:
-            if marker in (pr.get("body") or "") and pr.get("head", {}).get("sha") == result_sha:
-                return pr
         if self.head(branch) != result_sha:
             raise FactoryError("EVIDENCE_MISMATCH", "Remote branch does not match the verified result")
         return self.request("POST", f"{self.repository_path}/pulls", data={
-            "head": branch, "base": base, "title": title[:200], "body": body + "\n\n" + marker, "draft": True})
+            "head": branch, "base": base, "title": title[:200], "body": body + "\n\n" + marker, "draft": True}, before_send=before_create)
+
+    def find_pr(self, job_id: str, result_sha: str, branch: str, base: str) -> dict | None:
+        marker = self.marker("pr", job_id, result_sha)
+        existing = self.list_pages(f"{self.repository_path}/pulls", params={"state": "all", "head": f"{self.config.owner}:{branch}"})
+        matches = []
+        for pr in existing:
+            if marker in (pr.get("body") or "") and pr.get("head", {}).get("sha") == result_sha:
+                if (pr.get("base", {}).get("ref") != base or type(pr.get("number")) is not int
+                        or pr.get("html_url") != f"https://github.com/{self.config.owner}/{self.config.repository}/pull/{pr['number']}"):
+                    raise FactoryError("EVIDENCE_MISMATCH", "PR target differs from the registered intent")
+                matches.append(pr)
+        if len(matches) > 1:
+            raise FactoryError("EVIDENCE_MISMATCH", "Multiple PRs match one publication intent")
+        return matches[0] if matches else None
 
     def ci(self, result_sha: str) -> dict:
         if not SHA.fullmatch(result_sha):

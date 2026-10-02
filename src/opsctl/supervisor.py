@@ -23,6 +23,7 @@ from opsctl.models import StrictModel, WorkerProfile, PlanResult
 class Request(StrictModel):
     kind: Literal["worker", "command"]
     cwd: Path
+    run_dir: Path | None = None
     timeout: float = Field(ge=0.1, le=7200)
     argv: list[str] = Field(default_factory=list)
     profile: WorkerProfile | None = None
@@ -32,6 +33,9 @@ class Request(StrictModel):
 
     @model_validator(mode="after")
     def valid_kind(self):
+        if self.run_dir is not None and (not self.run_dir.is_absolute() or not self.run_dir.name.startswith("RUN-")
+                or not self.cwd.resolve().is_relative_to(self.run_dir.resolve().parent.parent)):
+            raise ValueError("Stage cwd must stay inside controller state")
         if self.kind == "worker" and (self.profile is None or self.argv):
             raise ValueError("Worker request requires a profile, not command arguments")
         if self.kind == "command" and (not self.argv or self.profile is not None):
@@ -120,10 +124,11 @@ def read(path: Path, limit: int = 8_000_000) -> dict:
         raise FactoryError("SUPERVISOR_UNCERTAIN", "Supervisor record cannot be verified") from exc
 
 
-def directory(cwd: Path, stage: str) -> Path:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", stage) or not cwd.parent.name.startswith("RUN-"):
+def directory(cwd: Path, stage: str, run_dir: Path | None = None) -> Path:
+    owner = run_dir or cwd.parent
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", stage) or not owner.name.startswith("RUN-"):
         raise FactoryError("INVALID_INPUT", "Invalid controller stage")
-    return cwd.parent / "supervisors" / stage
+    return owner / "supervisors" / stage
 
 
 def inspect(stage: Path) -> dict:
@@ -185,12 +190,12 @@ async def wait(stage: Path, cancelled: Callable[[], bool], on_start: Callable[[d
 
 async def execute(request: Request, stage: str, cancelled: Callable[[], bool],
                   on_start: Callable[[dict], None] | None = None, *, recover=False) -> dict:
-    folder = directory(request.cwd, stage)
+    folder = directory(request.cwd, stage, request.run_dir)
     file = folder / "request.json"
     content = request.model_dump_json().encode()
     if file.exists():
         previous = Request.model_validate(read(file, 2_000_000))
-        comparable = ("kind", "cwd", "profile", "argv", "timeout", "output_model", "planning")
+        comparable = ("kind", "cwd", "run_dir", "profile", "argv", "timeout", "output_model", "planning")
         if any(getattr(previous, key) != getattr(request, key) for key in comparable) or (not recover and previous.prompt != request.prompt):
             raise FactoryError("SUPERVISOR_UNCERTAIN", "Existing stage request differs")
         return await wait(folder, cancelled, on_start)
@@ -246,7 +251,7 @@ async def run(file: Path):
     from opsctl.worker import ImplementationResult, execute_direct, run_command
     request = Request.model_validate(read(file, 2_000_000))
     folder = file.parent
-    if folder != directory(request.cwd, folder.name).resolve():
+    if folder != directory(request.cwd, folder.name, request.run_dir).resolve():
         raise FactoryError("INVALID_INPUT", "Supervisor request is outside its run")
     digest = hashlib.sha256(file.read_bytes()).hexdigest()
     identity = {"pid": os.getpid(), "birth": fingerprint(os.getpid()),

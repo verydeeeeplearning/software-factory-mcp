@@ -44,7 +44,7 @@ class RemoteTests(unittest.TestCase):
                     return httpx.Response(200, json=[state["pr"]] if state["pr"] else [])
                 state["creates"] += 1
                 state["pr"] = {"number": 7, "html_url": "https://github.com/fixture/example/pull/7",
-                               "head": {"sha": sha}, "body": marker}
+                               "head": {"sha": sha}, "base": {"ref": "main"}, "body": marker}
                 raise httpx.ReadTimeout("injected response loss")
             if "/git/ref/" in request.url.path:
                 return httpx.Response(200, json={"object": {"sha": sha}})
@@ -78,6 +78,29 @@ class RemoteTests(unittest.TestCase):
             self.assertEqual("failed", client.ci(sha)["status"])
             state["conclusion"] = "success"
             self.assertEqual("green", client.ci(sha)["status"])
+        finally:
+            client.close()
+
+    def test_cancel_between_remote_reads_and_post_prevents_pr_creation(self):
+        sha = "a" * 40
+        writes = []
+        def handle(request):
+            if "access_tokens" in request.url.path:
+                return httpx.Response(201, json=self.token())
+            if request.method == "POST":
+                writes.append(request.url.path)
+                raise AssertionError("Cancelled intent must not POST")
+            if request.url.path.endswith("/pulls"):
+                return httpx.Response(200, json=[])
+            return httpx.Response(200, json={"object": {"sha": sha}})
+        client = GitHub(self.cfg, transport=httpx.MockTransport(handle))
+        try:
+            def cancelled():
+                raise FactoryError("CANCELLED", "Cancelled after the branch read")
+            with self.assertRaises(FactoryError) as error:
+                client.draft_pr("JOB-one", sha, "factory/job-one", "main", "Fix", "Evidence", before_create=cancelled)
+            self.assertEqual("CANCELLED", error.exception.code)
+            self.assertEqual([], writes)
         finally:
             client.close()
 

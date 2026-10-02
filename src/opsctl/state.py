@@ -475,10 +475,86 @@ class Store:
             if any(stored.get(k) != result.get(k) for k in ("result_sha", "pr_number", "pr_url")):
                 raise FactoryError("EVIDENCE_MISMATCH", "Publication record differs from the verified result")
 
+    def external_intent(self, job_id: str, generation: int, kind: str, payload: dict) -> dict:
+        if kind not in {"push", "pr"}:
+            raise FactoryError("INVALID_INPUT", "Unknown external operation")
+        with self.transaction() as db:
+            job = self._job(db, job_id)
+            self._fence(db, job, generation)
+            if json.loads(db.execute("SELECT value_json FROM runtime_control WHERE key='dispatch_paused'").fetchone()[0]):
+                raise FactoryError("CANCELLED", "Dispatch is paused")
+            method = "external:" + kind
+            hashed = digest(payload)
+            row = db.execute("SELECT * FROM operations WHERE project_id=? AND principal=? AND method=? AND request_key=?",
+                             (job["project_id"], job["principal"], method, job_id)).fetchone()
+            if row:
+                if row["payload_digest"] != hashed:
+                    raise FactoryError("EVIDENCE_MISMATCH", "External operation intent changed")
+                return row_data(row)
+            operation_id = identifier("OP")
+            now = time.time()
+            db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
+                operation_id, job["project_id"], job["principal"], method, job_id, hashed, job_id, "PENDING",
+                encode({"intent": payload}), now, now))
+            self._event(db, job, "EXTERNAL_INTENT", {"operation_id": operation_id, "kind": kind})
+            return row_data(db.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone())
+
+    def external_observed(self, operation_id: str, observation: dict) -> None:
+        # No lease fence here: an already-created remote result must survive cancellation/ownership changes.
+        with self.transaction() as db:
+            row = db.execute("SELECT * FROM operations WHERE operation_id=? AND method IN ('external:push','external:pr')", (operation_id,)).fetchone()
+            if row is None:
+                raise FactoryError("NOT_FOUND", "External operation intent is missing")
+            operation = row_data(row)
+            intent = operation["result"]["intent"]
+            expected_keys = {"branch", "result_sha"} | ({"pr_number", "pr_url"} if operation["method"] == "external:pr" else set())
+            if set(observation) != expected_keys:
+                raise FactoryError("EVIDENCE_MISMATCH", "Unexpected remote observation fields")
+            if (observation.get("result_sha") != intent["result_sha"]
+                    or observation.get("branch") != intent["branch"]):
+                raise FactoryError("EVIDENCE_MISMATCH", "Remote observation differs from its intent")
+            if operation["method"] == "external:pr" and (type(observation["pr_number"]) is not int
+                    or observation["pr_number"] <= 0
+                    or observation["pr_url"] != intent["remote"].removesuffix(".git") + "/pull/" + str(observation["pr_number"])):
+                raise FactoryError("EVIDENCE_MISMATCH", "Remote PR reference differs from its repository")
+            previous = operation["result"].get("observation")
+            if previous:
+                if previous != observation:
+                    raise FactoryError("EVIDENCE_MISMATCH", "Remote observation changed")
+                return
+            result = {"intent": intent, "observation": observation}
+            db.execute("UPDATE operations SET status='DONE',result_json=?,updated_at=? WHERE operation_id=?",
+                       (encode(result), time.time(), operation_id))
+            job = self._job(db, operation["job_id"])
+            self._event(db, job, "EXTERNAL_OBSERVED", {"operation_id": operation_id, **observation})
+            if operation["method"] == "external:pr":
+                published = {**observation, "secret_scan": intent["secret_scan"], "ci": {
+                    "status": "unknown", "reason": "CI has not been observed", "result_sha": intent["result_sha"]}}
+                db.execute("INSERT INTO publications VALUES(?,?,?) ON CONFLICT(job_id) DO NOTHING",
+                           (job["job_id"], encode(published), time.time()))
+                saved = json.loads(db.execute("SELECT result_json FROM publications WHERE job_id=?", (job["job_id"],)).fetchone()[0])
+                if any(saved.get(key) != observation[key] for key in ("result_sha", "pr_number", "pr_url")):
+                    raise FactoryError("EVIDENCE_MISMATCH", "PR observation conflicts with the saved publication")
+
+    def external_operations(self, job_id: str) -> list[dict]:
+        with closing(self.connect()) as db:
+            return [row_data(row) for row in db.execute("SELECT * FROM operations WHERE job_id=? "
+                "AND method IN ('external:push','external:pr') ORDER BY created_at", (job_id,))]
+
+    def pending_external(self, before: float) -> list[dict]:
+        with closing(self.connect()) as db:
+            return [row_data(row) for row in db.execute("SELECT * FROM operations WHERE status='PENDING' "
+                "AND method IN ('external:push','external:pr') AND updated_at<? ORDER BY created_at LIMIT 100", (before,))]
+
+    def external_checked(self, operation_id: str) -> None:
+        with self.transaction() as db:
+            db.execute("UPDATE operations SET updated_at=? WHERE operation_id=?", (time.time(), operation_id))
+
     def pending_ci(self, before: float) -> list[dict]:
         with closing(self.connect()) as db:
             rows = db.execute("SELECT p.*,j.project_id FROM publications p JOIN jobs j USING(job_id) WHERE p.updated_at<?", (before,))
-            return [record for row in rows if (record := row_data(row))["result"]["ci"]["status"] == "pending"]
+            return [record for row in rows if (record := row_data(row))["result"]["ci"]["status"] == "pending"
+                    or record["result"]["ci"].get("reason") == "CI has not been observed"]
 
     def update_ci(self, job_id: str, result_sha: str, ci: dict) -> None:
         with self.transaction() as db:

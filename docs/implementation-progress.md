@@ -1,6 +1,6 @@
 # Implementation progress
 
-Date: 2026-10-02. Work resumed at the user's request. The full approved plan remains the objective. This file records evidence, not completion claims.
+Date: 2026-10-03 (Asia/Seoul). Work continues at the user's request. The full approved plan remains the objective. This file records evidence, not completion claims.
 
 ## User steering
 
@@ -11,13 +11,21 @@ Date: 2026-10-02. Work resumed at the user's request. The full approved plan rem
 
 ## Resumed progress
 
+- Added durable push/PR intents using the existing operation ledger. Authenticated branch/PR observations are retained even after cancellation or lease change, without rewriting a terminal Job.
+- A lost push response is checked against the remote SHA; a matching branch is reused and a changed branch is rejected. Pending PR results are reconciled read-only, including for cancelled Jobs. No retry or cancellation deletes branches/PRs.
+- PR creation rechecks cancellation/authorization after remote reads and token refresh, immediately before POST. Changed project validation policy cannot silently redefine an older Job's CI requirements.
+- Publication scanning now uses the durable stage supervisor under the finalization Run. Restart can reuse a completed scan and reconstruct remote results through the ledger.
+- Latest complete suite: 40 tests, 39 passed and 1 Unix-only test skipped on Windows. New response-loss/cancellation cases use mock remote state; live GitHub acceptance remains pending.
+- Latest wheel build passed. Existing local Hermes called doctor/status through `.factory/client.yaml`; returned owner/native PID/job status matched IPC. Evidence: `.factory/hermes-publication-ledger-smoke.json`.
+- Current development engine session: 47801, native PID 9924. Prior session 50335 and PID 17520 were confirmed unavailable before starting this engine. Revalidate handles before reuse.
+
 - Added a separate controller supervisor for coding and verification stages. Its bounded result, cancellation marker, request digest, and OS process birth identity survive engine death.
 - Engine restart reconnects validated receipts using the same Run and attempt, increases the lease generation, and fences the old owner. Incomplete receipts or unconfirmed cleanup block resume/dispatch rather than starting another worker.
 - Real Windows process tests killed the native observer/engine PID, verified the supervisor survived, and completed the same Run. A pipeline fixture reused its test-only worker result and actual verification result; coding/verification counters remained one. This is not proof of real model coding success.
 - Added a supervisor-owned Windows Job Object before child creation, trusted bootstrap working directory, cancellation-before-new-work guards, and Unix process-group cleanup. Darwin birth-time code follows the public OS structure but remains untested on the actual Mac.
-- Latest complete suite: 38 tests, 37 passed and 1 Unix-only test skipped on Windows. Wheel build passed and contains the supervisor and all three migrations.
+- Supervisor checkpoint suite: 38 tests, 37 passed and 1 Unix-only test skipped on Windows. Wheel build passed and contains the supervisor and all three migrations.
 - Actual existing Hermes called doctor through `.factory/client.yaml`; returned owner and native PID matched independent IPC. Evidence: `.factory/hermes-supervisor-smoke.json`.
-- Current development engine session: 50335, native PID 17520, no coding job started by this smoke. Revalidate before using a recorded handle.
+- The supervisor smoke used engine session 50335 / PID 17520; that process is no longer current.
 - Next: remaining publication crash windows, backup/retention and service lifecycle acceptance, then the outstanding M3–M6 implementation. Mac connection stays last.
 
 ## Earlier paused checkpoint
@@ -47,7 +55,7 @@ Date: 2026-10-02. Work resumed at the user's request. The full approved plan rem
 - Protected registered read-only verification files and enforced execution of all acceptance-criterion commands. Credential-bearing plans are quarantined before saving or sharing.
 - Added the official Claude adapter using its existing subscription authentication. The live account is authenticated but inference is paused by its weekly limit.
 - Implemented streaming authenticated encryption, consistent DB snapshots, commit bundles, checksummed artifacts, and guarded restore.
-- Current wheel build succeeded and contains the supervisor and all three migrations. The current suite has 37 passing tests and one Unix-only skip. Schema version 3 has explicit migrations and pre-upgrade snapshots.
+- Current wheel build succeeded and contains the supervisor and all three migrations. The current suite has 39 passing tests and one Unix-only skip. Schema version 3 has explicit migrations and pre-upgrade snapshots; external intents reuse its operation table.
 
 ## Current live acceptance
 

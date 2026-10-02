@@ -30,6 +30,10 @@ After all tasks succeed, a separate Run verifies a trusted publication clone, ru
 
 Draft PR creation reconciles the automation marker and exact head SHA after uncertain responses. Bounded retries reuse the checkpoint and do not rerun successful coding tasks or reset their attempt counters. Exhaustion is terminal. No main push or automatic merge/deployment is provided.
 
+Before push/PR writes the controller persists an operation intent. Push response loss triggers an authenticated branch-SHA read; matching results are reused and changed automation branches are not overwritten. PR creation checks current authorization/cancellation after reads and token refresh, immediately before POST.
+
+The engine reconciles pending operations every 30 seconds through read-only GitHub calls. It can record a branch or PR after the Job was cancelled, without changing the cancelled Job's version/status. `factory_status.external_operations` shows pending/observed results. Cancellation does not delete existing remote objects. A recovered PR initially has unknown CI until its result SHA is observed; changed validation configuration cannot silently make old CI green.
+
 Job success records the verified local result/Draft PR. CI follows separately and can be `pending`, `green`, `failed`, or `unknown`. Only successful registered checks on the exact result SHA are green; skipped checks and another commit's results cannot pass. CI updates do not rewrite a terminal Job.
 
 ## Operator controls
