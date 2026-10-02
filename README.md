@@ -12,6 +12,7 @@ The approved implementation plan is in [.omx/plans/software-factory-mcp-implemen
 - Official Codex and Claude Code CLI adapters, scoped context snapshots, private per-run Git repositories/worktrees, protected verification files, and checksummed/redacted evidence.
 - GitHub plan Issues, authenticated numeric-actor approvals with expiry, controller-only publication, Draft PR reconciliation after uncertain responses, and CI checks bound to the exact result SHA. These remote paths have deterministic tests; live GitHub acceptance remains pending.
 - Authenticated encrypted backups containing SQLite snapshots, artifacts, and unpushed commits; restore requires an empty destination.
+- Final checkpoint verification reruns all approved acceptance commands at the publication SHA and rejects tracked-file changes during tests. Publication retries reuse saved passing final evidence.
 - Hermes configuration insertion that preserves other existing values and comments, with a backup and conflict checks.
 
 This is under active implementation. macOS/container isolation, live PR acceptance, the remaining recovery cases, Council/parallelism, deployment, incidents, and evaluation gates are not claimed complete. Windows development results do not certify production isolation.

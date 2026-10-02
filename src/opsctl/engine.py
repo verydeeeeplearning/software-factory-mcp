@@ -227,6 +227,10 @@ class Engine:
                 _, plan = await asyncio.to_thread(self.checked_plan, job["plan_id"], job["plan_version"])
                 if not job.get("reconnected"):
                     await asyncio.to_thread(self.check_approval, project, plan)
+                if job.get("task_checkpointed"):
+                    self.store.change(job["job_id"], "QUEUED", {"summary": "Recovered verified task checkpoint"}, generation=generation)
+                    self.store.finish_run(run_id, {"exit_code": 0})
+                    return
                 if job["task"] is None:
                     await self.publish(job, project)
                     return
@@ -345,8 +349,35 @@ class Engine:
         if self.store.job(job["job_id"])["status"] != "VERIFYING":
             self.store.change(job["job_id"], "VERIFYING", generation=job["generation"])
         checkpoint = job["result"]
+        verified = checkpoint.get("final_verification")
+        if verified is None:
+            worktree = self.config.state_dir / "workspaces" / job["run_id"] / "task"
+            if not job.get("reconnected"):
+                worktree = await asyncio.to_thread(workspace.prepare, project, self.config.state_dir,
+                    job["run_id"], checkpoint["checkpoint_sha"], Path(checkpoint["checkpoint_repository"]))
+            plan = job["payload"]["plan"]
+            command_ids = {name for criterion in plan["acceptance_criteria"] for name in criterion["command_ids"]}
+            command_ids.update(name for task in plan["tasks"] for name in task["test_command_ids"])
+            tests = await self.verify(job, project, worktree, checkpoint["checkpoint_sha"], command_ids)
+            from opsctl.evidence import scan_commits
+            paths = await asyncio.to_thread(workspace.verify_commit, worktree, job["payload"]["base_sha"],
+                checkpoint["checkpoint_sha"], project.allowed_paths, project.forbidden_paths + project.read_only_paths)
+            scan = await asyncio.to_thread(scan_commits, worktree, job["payload"]["base_sha"], checkpoint["checkpoint_sha"])
+            tasks = self.store.job(job["job_id"])["tasks"]
+            verified = {"schema_version": "1", "job_id": job["job_id"], "run_id": job["run_id"],
+                "base_sha": job["payload"]["base_sha"], "result_sha": checkpoint["checkpoint_sha"],
+                "changed_paths": paths, "tests": tests, "acceptance_criteria": plan["acceptance_criteria"],
+                "task_evidence": [{"task_id": t["name"], "result_sha": t["result"]["result_sha"],
+                                   "artifact_ref": t["result"].get("artifact_ref")} for t in tasks],
+                "secret_scan": scan, "review": {"status": "not_run"}, "ci": {"status": "not_run"},
+                "known_limits": list(dict.fromkeys(limit for t in tasks for limit in t["result"]["known_limits"])),
+                "development": self.config.development}
+            ref = self.artifacts.write(job["job_id"], "evidence", verified, job["run_id"])
+            checkpoint = self.store.verification_done(job["job_id"], job["generation"], verified, ref)["result"]
+        if verified["result_sha"] != checkpoint["checkpoint_sha"]:
+            raise FactoryError("EVIDENCE_MISMATCH", "Final evidence differs from the publication SHA")
+        self.artifacts.read(job["job_id"], checkpoint["evidence_ref"], 0)
         if not project.github:
-            self.artifacts.read(job["job_id"], checkpoint["evidence_ref"], 0)
             await asyncio.to_thread(publication.prepare_publish, project, self.config.state_dir, job["job_id"],
                 Path(checkpoint["checkpoint_repository"]), job["payload"]["base_sha"], checkpoint["checkpoint_sha"])
             self.store.change(job["job_id"], "SUCCEEDED", {"summary": "Local implementation verified",
@@ -357,9 +388,7 @@ class Engine:
         if published and published["result_sha"] != checkpoint["checkpoint_sha"]:
             raise FactoryError("EVIDENCE_MISMATCH", "Publication differs from the saved checkpoint")
         if published is None:
-            body = json.dumps({"plan_id": job["plan_id"], "base_sha": job["payload"]["base_sha"],
-                "result_sha": checkpoint["checkpoint_sha"], "evidence_ref": checkpoint["evidence_ref"],
-                "review": "not_run", "development": self.config.development}, indent=2)
+            body = self.pr_body(job, verified, checkpoint["evidence_ref"])
             published = await asyncio.to_thread(publication.publish, project, self.config.state_dir, job["job_id"],
                 Path(checkpoint["checkpoint_repository"]), job["payload"]["base_sha"], checkpoint["checkpoint_sha"], body,
                 lambda: self.store.fence(job["job_id"], job["generation"]),
@@ -376,6 +405,39 @@ class Engine:
         project, plan = self.checked_plan(job["plan_id"], job["plan_version"])
         self.check_approval(project, plan)
         self.store.fence(job["job_id"], job["generation"])
+
+    @staticmethod
+    def pr_body(job, evidence, ref):
+        plan = job["payload"]["plan"]
+        return (plan["objective"] + "\n\nAcceptance criteria:\n"
+            + "\n".join(f"- {c['id']}: {c['description']} ({', '.join(c['command_ids'])})" for c in plan["acceptance_criteria"])
+            + "\n\nChanged paths:\n" + "\n".join("- " + path for path in evidence["changed_paths"])
+            + "\n\nFinal SHA verification:\n" + "\n".join(f"- {t['command_id']}: exit {t['exit_code']}" for t in evidence["tests"])
+            + "\n\n" + json.dumps({"plan_id": job["plan_id"], "base_sha": evidence["base_sha"],
+                "result_sha": evidence["result_sha"], "evidence_ref": ref, "review": "not_run",
+                "ci": "pending observation after PR creation", "known_limits": evidence["known_limits"],
+                "development": evidence["development"]}, ensure_ascii=False, indent=2))
+
+    async def verify(self, job, project, worktree, result_sha, command_ids):
+        tests = []
+        await asyncio.to_thread(workspace.verify_checkout, worktree, result_sha)
+        for command in project.test_commands:
+            if command.id not in command_ids:
+                continue
+            output = await worker.verify_command(command.argv, worktree, command.timeout_seconds, command.id,
+                lambda: self.cancelled(job["job_id"]), lambda value: self.store.process(job["run_id"], value),
+                recover=job.get("reconnected", False))
+            ref = self.artifacts.write(job["job_id"], "test-output", output, job["run_id"])
+            await asyncio.to_thread(workspace.verify_checkout, worktree, result_sha)
+            if output["error_code"]:
+                raise FactoryError(output["error_code"], "Verification command did not finish")
+            tests.append({"command_id": command.id, "exit_code": output["exit_code"], "artifact_ref": ref,
+                          "result_sha": result_sha})
+            if output["exit_code"]:
+                raise FactoryError("VERIFICATION_FAILED", "Registered verification command failed")
+        if {t["command_id"] for t in tests} != set(command_ids):
+            raise FactoryError("EVIDENCE_MISMATCH", "Final verification is missing a required command")
+        return tests
 
     async def implement(self, job, project, worktree, cancelled, on_start):
         task = job["task"]["payload"]
@@ -401,27 +463,17 @@ class Engine:
                                         result_sha, project.allowed_paths, write_denied)
         from opsctl.evidence import scan_commits
         scan = await asyncio.to_thread(scan_commits, worktree, job["payload"]["base_sha"], result_sha)
-        tests = []
-        for command in project.test_commands:
-            if command.id in task["test_command_ids"]:
-                output = await worker.verify_command(command.argv, worktree, command.timeout_seconds, command.id,
-                    cancelled, on_start, recover=job.get("reconnected", False))
-                ref = self.artifacts.write(job["job_id"], "test-output", output, job["run_id"])
-                if output["error_code"]:
-                    raise FactoryError(output["error_code"], "Verification command did not finish")
-                tests.append({"command_id": command.id, "exit_code": output["exit_code"], "artifact_ref": ref})
-                if output["exit_code"]:
-                    raise FactoryError("VERIFICATION_FAILED", "Registered verification command failed")
+        tests = await self.verify(job, project, worktree, result_sha, task["test_command_ids"])
         evidence = {"schema_version": "1", "job_id": job["job_id"], "run_id": job["run_id"],
                     "base_sha": job["payload"]["base_sha"], "result_sha": result_sha,
                     "changed_paths": paths, "tests": tests, "secret_scan": scan,
                     "review": {"status": "not_run"}, "ci": {"status": "not_run"},
                     "known_limits": result.known_limits, "development": self.config.development}
         ref = self.artifacts.write(job["job_id"], "evidence", evidence, job["run_id"])
-        last = self.store.task_done(job["task"]["task_id"], job["job_id"], job["generation"], evidence, {
+        self.store.task_done(job["task"]["task_id"], job["job_id"], job["generation"], {**evidence, "artifact_ref": ref}, {
             "checkpoint_sha": result_sha, "checkpoint_repository": str(worktree), "evidence_ref": ref})
-        self.store.change(job["job_id"], "SUCCEEDED" if last and not project.github else "QUEUED", {
-            "summary": "Local implementation verified" if last and not project.github else "Task verified",
+        self.store.change(job["job_id"], "QUEUED", {
+            "summary": "Task verified; continue remaining tasks and final verification",
             "ci": {"status": "not_run"}, "next_action": "review_evidence"}, generation=job["generation"])
         self.store.finish_run(job["run_id"], {"exit_code": 0, "evidence_ref": ref})
 

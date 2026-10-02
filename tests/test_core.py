@@ -219,7 +219,7 @@ class CoreTests(unittest.TestCase):
                 raise FactoryError("TRANSIENT", "Checkpoint saved but response lost", retryable=True)
             return change(job_id, status, *args, **kwargs)
         with patch("opsctl.worker.execute", new=coding), patch.object(engine.store, "change", new=crash_window):
-            for _ in range(2):
+            for _ in range(3):
                 run = engine.store.claim("test", 30, {"fixture": 2})
                 asyncio.run(engine.execute(run))
         self.assertEqual("RETRY_WAIT", engine.store.job(started["job_id"])["status"])
@@ -229,9 +229,80 @@ class CoreTests(unittest.TestCase):
             asyncio.run(engine.execute(engine.store.claim("test", 30, {"fixture": 2})))
         final = engine.store.job(started["job_id"])
         self.assertEqual("SUCCEEDED", final["status"])
-        self.assertEqual(3, len(final["runs"]))
+        self.assertEqual(4, len(final["runs"]))
         self.assertTrue(all(t["status"] == "SUCCEEDED" for t in final["tasks"]))
+        evidence = final["result"]["final_verification"]
+        self.assertEqual(final["result"]["checkpoint_sha"], evidence["result_sha"])
+        self.assertTrue(all(t["result_sha"] == evidence["result_sha"] for t in evidence["tests"]))
         self.assertIn("return a - b", (self.project.repository / "example.py").read_text())
+
+    def test_final_verification_rejects_a_later_task_regression(self):
+        self.project.test_commands.append(self.project.test_commands[0].model_copy(update={
+            "id": "other", "argv": [sys.executable, "-c", "from example import other;assert other()==2"]}))
+        engine = Engine(config.settings(save_config(self.root, self.project)))
+        engine.handle("factory_plan", {"project_id": "fixture", "objective": "Fix both", "request_id": "plan"})
+        plan = plan_result()
+        plan.acceptance_criteria.append(plan.acceptance_criteria[0].model_copy(update={"id": "AC-2", "command_ids": ["other"]}))
+        plan.tasks.append(plan.tasks[0].model_copy(update={"task_id": "other", "dependencies": ["fix"], "test_command_ids": ["other"]}))
+        planning = engine.store.claim("test", 30, {"fixture": 2})
+        with patch("opsctl.worker.execute", new=AsyncMock(return_value=(plan, {"exit_code": 0}))):
+            asyncio.run(engine.execute(planning))
+        refs = engine.store.job(planning["job_id"])["result"]["plan_result"]
+        started = engine.handle("factory_start", {"plan_id": refs["plan_id"], "plan_version": 1, "idempotency_key": "start"})
+        coding_calls = []
+        async def coding(profile, worktree, *args, **kwargs):
+            coding_calls.append(worktree)
+            operator = "+" if len(coding_calls) == 1 else "-"
+            (worktree / "example.py").write_text(f"def add(a,b):\n    return a{operator}b\ndef other():\n    return 2\n")
+            return worker.ImplementationResult(completed=True, summary="Fixture", known_limits=[]), {"exit_code": 0}
+        with patch("opsctl.worker.execute", new=coding), patch("opsctl.publication.publish") as publish:
+            for _ in range(3):
+                asyncio.run(engine.execute(engine.store.claim("test", 30, {"fixture": 2})))
+            publish.assert_not_called()
+        final = engine.store.job(started["job_id"])
+        self.assertEqual("BLOCKED", final["status"])
+        self.assertEqual("VERIFICATION_FAILED", final["result"]["error_code"])
+        self.assertTrue(all(t["status"] == "SUCCEEDED" for t in final["tasks"]))
+        self.assertEqual(2, len(coding_calls))
+        self.assertNotIn("final_verification", final["result"])
+
+    def test_reconnect_after_task_checkpoint_continues_the_remaining_tasks(self):
+        engine = Engine(config.settings(save_config(self.root, self.project)))
+        planning = engine.handle("factory_plan", {"project_id": "fixture", "objective": "Fix", "request_id": "plan"})
+        plan = plan_result()
+        plan.tasks.append(plan.tasks[0].model_copy(update={"task_id": "next", "dependencies": ["fix"]}))
+        with patch("opsctl.worker.execute", new=AsyncMock(return_value=(plan, {"exit_code": 0}))):
+            asyncio.run(engine.execute(engine.store.claim("test", 30, {"fixture": 2})))
+        refs = engine.store.job(planning["job_id"])["result"]["plan_result"]
+        started = engine.handle("factory_start", {"plan_id": refs["plan_id"], "plan_version": 1, "idempotency_key": "start"})
+        run = engine.store.claim("old", 30, {"fixture": 2})
+        engine.store.change(started["job_id"], "VERIFYING", generation=run["generation"])
+        engine.store.task_done(run["task"]["task_id"], started["job_id"], run["generation"], {}, {})
+        current = engine.store.job(started["job_id"])
+        recovered = engine.store.reattach(started["job_id"], run["run_id"], "new", current["version"], 30)
+        with patch.object(engine, "publish", new=AsyncMock(side_effect=AssertionError("Tasks remain"))):
+            asyncio.run(engine.execute(recovered))
+        self.assertEqual("QUEUED", engine.store.job(started["job_id"])["status"])
+        next_run = engine.store.claim("new", 30, {"fixture": 2})
+        self.assertEqual("next", next_run["task"]["name"])
+        self.assertEqual(1, next_run["attempts"] - run["attempts"])
+
+    def test_verification_cannot_repair_the_checkout_and_claim_the_original_sha_passed(self):
+        self.project.test_commands[0].argv = [sys.executable, "-c",
+            "from pathlib import Path;Path('example.py').write_text('def add(a,b):\\n    return a+b\\n')"]
+        engine = Engine(config.settings(save_config(self.root, self.project)))
+        planning = engine.handle("factory_plan", {"project_id": "fixture", "objective": "Fix", "request_id": "plan"})
+        with patch("opsctl.worker.execute", new=AsyncMock(return_value=(plan_result(), {"exit_code": 0}))):
+            asyncio.run(engine.execute(engine.store.claim("test", 30, {"fixture": 2})))
+        refs = engine.store.job(planning["job_id"])["result"]["plan_result"]
+        started = engine.handle("factory_start", {"plan_id": refs["plan_id"], "plan_version": 1, "idempotency_key": "start"})
+        with patch("opsctl.worker.execute", new=AsyncMock(return_value=(
+                worker.ImplementationResult(completed=True, summary="Claimed done", known_limits=[]), {"exit_code": 0}))):
+            asyncio.run(engine.execute(engine.store.claim("test", 30, {"fixture": 2})))
+        final = engine.store.job(started["job_id"])
+        self.assertEqual("QUARANTINED", final["status"])
+        self.assertEqual("EVIDENCE_MISMATCH", final["result"]["error_code"])
+        self.assertNotIn("checkpoint_sha", final["result"])
 
     def test_expired_lease_cannot_publish_a_late_result(self):
         job = self.enqueue()

@@ -303,7 +303,8 @@ class Store:
                        (generation, owner, time.time() + lease_seconds, run_id))
             task = db.execute("SELECT * FROM tasks WHERE task_id=?", (run["task_id"],)).fetchone() if run["task_id"] else None
             result = self._job(db, job_id)
-            result.update(run_id=run_id, task=row_data(task) if task and task["status"] != "SUCCEEDED" else None, reconnected=True)
+            result.update(run_id=run_id, task=row_data(task) if task and task["status"] != "SUCCEEDED" else None,
+                          reconnected=True, task_checkpointed=bool(task and task["status"] == "SUCCEEDED"))
             self._event(db, result, "RECONNECTED", {"run_id": run_id, "previous_generation": run["generation"], "generation": generation})
             return result
 
@@ -342,6 +343,18 @@ class Store:
             db.execute("UPDATE jobs SET result_json=?,version=version+1,updated_at=? WHERE job_id=?",
                        (encode({**job["result"], **checkpoint}), time.time(), job_id))
             return db.execute("SELECT COUNT(*) FROM tasks WHERE job_id=? AND status!='SUCCEEDED'", (job_id,)).fetchone()[0] == 0
+
+    def verification_done(self, job_id: str, generation: int, evidence: dict, artifact_ref: str) -> dict:
+        with self.transaction() as db:
+            job = self._job(db, job_id)
+            self._fence(db, job, generation)
+            if (evidence["result_sha"] != job["result"].get("checkpoint_sha")
+                    or db.execute("SELECT 1 FROM tasks WHERE job_id=? AND status!='SUCCEEDED'", (job_id,)).fetchone()):
+                raise FactoryError("EVIDENCE_MISMATCH", "Final verification differs from the checkpoint")
+            result = {**job["result"], "final_verification": evidence, "evidence_ref": artifact_ref}
+            db.execute("UPDATE jobs SET result_json=?,version=version+1,updated_at=? WHERE job_id=?",
+                       (encode(result), time.time(), job_id))
+            return self._job(db, job_id)
 
     def cancel(self, job_id: str, version: int, reason: str) -> dict:
         with self.transaction() as db:

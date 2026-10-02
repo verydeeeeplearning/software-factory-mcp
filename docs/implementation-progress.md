@@ -11,6 +11,11 @@ Date: 2026-10-03 (Asia/Seoul). Work continues at the user's request. The full ap
 
 ## Resumed progress
 
+- Added final verification of every approved acceptance/task command at the final checkpoint SHA, before local success or PR publication. Passing final evidence is durable and reused after publication retries.
+- Verification and publication scanning reject a changed HEAD or tracked checkout. Final evidence includes all task evidence, acceptance criteria and exact-SHA test results; PR descriptions now include objective, changed paths, validation and known limits.
+- Reconnection after a Task checkpoint resumes remaining tasks rather than entering publication early. Added actual-command regressions for a later Task breaking an earlier criterion and a test rewriting the committed file.
+- Latest complete suite for this checkpoint: 43 tests, 42 passed and 1 Unix-only skip. Native restart tests still reuse the original coding/verifier Run and execute the distinct final verification stage.
+
 - Added durable push/PR intents using the existing operation ledger. Authenticated branch/PR observations are retained even after cancellation or lease change, without rewriting a terminal Job.
 - A lost push response is checked against the remote SHA; a matching branch is reused and a changed branch is rejected. Pending PR results are reconciled read-only, including for cancelled Jobs. No retry or cancellation deletes branches/PRs.
 - PR creation rechecks cancellation/authorization after remote reads and token refresh, immediately before POST. Changed project validation policy cannot silently redefine an older Job's CI requirements.

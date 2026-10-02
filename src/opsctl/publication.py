@@ -13,7 +13,7 @@ from opsctl.models import Project
 from opsctl.state import Store
 from opsctl import supervisor
 from opsctl.worker import run_command
-from opsctl.workspace import SHA, git, verify_commit
+from opsctl.workspace import SHA, git, verify_commit, verify_checkout
 
 
 def scanner(project: Project, repo: Path, base_sha: str, result_sha: str, fence: Callable[[], None] | None = None,
@@ -43,6 +43,7 @@ def scanner(project: Project, repo: Path, base_sha: str, result_sha: str, fence:
         raise FactoryError("SCANNER_UNAVAILABLE", "Registered publication scanner did not finish")
     if result["exit_code"]:
         raise FactoryError("SECRET_DETECTED", "The registered publication scanner did not pass")
+    verify_checkout(repo, result_sha)
     return {"passed": True, "command_id": command.id, "base_sha": base_sha, "result_sha": result_sha}
 
 

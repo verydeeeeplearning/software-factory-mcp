@@ -92,6 +92,12 @@ def verify_commit(worktree: Path, base_sha: str, result_sha: str, allowed: list[
     return paths
 
 
+def verify_checkout(worktree: Path, result_sha: str) -> None:
+    if (git(worktree, "rev-parse", "HEAD") != result_sha
+            or git(worktree, "status", "--porcelain=v1", "--untracked-files=no")):
+        raise FactoryError("EVIDENCE_MISMATCH", "Verification changed the committed checkout")
+
+
 def context_snapshot(worktree: Path, allowed: list[str], forbidden: list[str], max_bytes: int = 262144) -> dict:
     """Provide verified, scoped context even if a native CLI cannot shell-read on this platform."""
     sha = git(worktree, "rev-parse", "HEAD")
