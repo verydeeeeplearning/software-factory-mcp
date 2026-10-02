@@ -4,6 +4,7 @@ import logging
 import os
 import platform
 import shutil
+import signal
 import threading
 import time
 from pathlib import Path
@@ -31,6 +32,9 @@ class Engine:
         self.config = config
         if os.name == "nt" and not config.development:
             raise FactoryError("PLATFORM_NOT_ACCEPTED", "Windows requires explicit development mode")
+        config.state_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            config.state_dir.chmod(0o700)
         self.store = Store(config.state_dir / "state.db")
         self.artifacts = Artifacts(config.state_dir, self.store)
         self.stop = threading.Event()
@@ -202,7 +206,8 @@ class Engine:
             request.idempotency_key, self.config.principal, project.worker.max_attempts))
 
     def cancelled(self, job_id: str) -> bool:
-        return self.stop.is_set() or self.store.job(job_id)["status"] == "CANCEL_REQUESTED"
+        return (self.stop.is_set() or self.store.dispatch_paused()
+                or self.store.job(job_id)["status"] == "CANCEL_REQUESTED")
 
     async def execute(self, job: dict) -> None:
         run_id, generation = job["run_id"], job["generation"]
@@ -425,12 +430,18 @@ class Engine:
                 pass  # Failed/revoked observations never create an approval.
 
     async def loop(self):
+        if os.name != "nt" and threading.current_thread() is threading.main_thread():
+            loop = asyncio.get_running_loop()
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                loop.add_signal_handler(signum, self.handle, "operator_stop", {})
         # A process surviving an old engine is not automatically a resumable verified run.
         for job in self.store.unfinished():
             self.store.change(job["job_id"], "BLOCKED", {"summary": "Engine restarted; previous run requires reconciliation"})
         while not self.stop.is_set():
             await asyncio.to_thread(self.poll_approvals)
             await asyncio.to_thread(self.poll_ci)
+            if self.stop.is_set():
+                break
             limits = {p.project_id: p.worker.max_attempts for p in self.projects.values()}
             job = self.store.claim(self.owner, 30, limits)
             if job:
@@ -448,8 +459,8 @@ class Engine:
     def run(self):
         with EngineLock(self.config.state_dir / "engine.lock"):
             ipc = IPCServer(self.config, self.handle)
-            ipc.start()
             try:
+                ipc.start()
                 asyncio.run(self.loop())
             finally:
                 ipc.close()

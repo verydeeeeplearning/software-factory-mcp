@@ -16,6 +16,8 @@ The approved implementation plan is in [.omx/plans/software-factory-mcp-implemen
 
 This is under active implementation. macOS/container isolation, live PR acceptance, the remaining recovery cases, Council/parallelism, deployment, incidents, and evaluation gates are not claimed complete. Windows development results do not certify production isolation.
 
+Implementation is currently paused at the user's request. The latest checkpoint has 34 passing tests and one Unix-only skip. The local test engine is stopped; see [implementation progress](docs/implementation-progress.md) before resuming.
+
 ## Local development
 
 ```powershell
@@ -69,7 +71,7 @@ See [approval and publication operations](docs/runbooks/approval-and-publication
 
 ## Verification
 
-The latest complete test run has 28 passing checks, including concurrent schema initialization, revoked/expired/tampered approvals, durable emergency pause, bounded retries, checkpoint recovery without recoding, scanner-before-token enforcement, process cleanup on persistence failure, exact-SHA CI, and encrypted restore of unpushed commits.
+The latest suite ran 35 checks: 34 passed and one Unix-only shutdown test was skipped on Windows. It covers concurrent schema initialization, connection-only clients, registration/removal preservation, peer/operator authorization, revoked/expired/tampered approvals, durable pause, bounded retries, checkpoint recovery, process cleanup, exact-SHA CI, and encrypted restore.
 
 The live Hermes acceptance first verified the real engine owner's random ID through its MCP tool, then enqueued real plans. Real coding failures stay visible as BLOCKED/FAILED; tests and documentation do not convert a blocked edit into success.
 

@@ -115,6 +115,8 @@ def windows_job(pid: int):
 async def run_command(argv: list[str], cwd: Path, timeout: float, cancelled: Callable[[], bool],
                       *, stdin: str | None = None, on_start: Callable[[dict], None] | None = None,
                       env: dict | None = None) -> dict:
+    if cancelled():
+        raise FactoryError("CANCELLED", "Run was cancelled before process launch")
     options = {"start_new_session": True} if os.name != "nt" else {
         "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
     proc = await asyncio.create_subprocess_exec(

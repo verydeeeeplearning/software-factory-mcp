@@ -45,7 +45,18 @@ class Store:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db:
-            db.execute("PRAGMA journal_mode=WAL")
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    db.execute("PRAGMA journal_mode=WAL").fetchone()
+                    break
+                except sqlite3.OperationalError as exc:
+                    # SQLite's journal-mode transition can return BUSY without invoking busy_timeout.
+                    if (getattr(exc, "sqlite_errorcode", 0) & 0xff) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise FactoryError("DATABASE_BUSY", "Database startup is busy", retryable=True) from exc
+                    time.sleep(0.05)
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1, 2, 3):
                 raise FactoryError("SCHEMA_MISMATCH", "Database requires a different package version")

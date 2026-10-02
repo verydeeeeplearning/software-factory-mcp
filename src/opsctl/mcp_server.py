@@ -8,7 +8,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from opsctl import __version__
-from opsctl.config import settings
+from opsctl.config import client
 from opsctl.errors import FactoryError
 from opsctl.ipc import call
 from opsctl.models import Identifier, RequestKey
@@ -19,7 +19,7 @@ Limit = Annotated[int, Field(ge=1, le=100)]
 
 
 def create_server(config_path: Path) -> MCPServer:
-    config = settings(config_path)
+    config = client(config_path)
     server = MCPServer(
         "Software Factory", version=__version__,
         instructions="Use plan/status for asynchronous work; jobs survive this connection. "

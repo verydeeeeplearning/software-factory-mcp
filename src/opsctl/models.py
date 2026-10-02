@@ -139,9 +139,29 @@ class Settings(StrictModel):
     projects: list[Path] = Field(default_factory=list)
     development: bool = False
     socket_path: Path | None = None
+    socket_gid: int | None = Field(default=None, ge=0)
     allowed_peer_uids: list[int] = Field(default_factory=list)
     poll_seconds: float = Field(default=1, ge=0.05, le=60)
     backup_dir: Path | None = None
+
+
+class ClientSettings(StrictModel):
+    schema_version: Literal["1"] = "1"
+    transport: Literal["unix", "pipe"]
+    endpoint: str = Field(min_length=1, max_length=240)
+    key_file: Path | None = None
+
+    @model_validator(mode="after")
+    def local_endpoint(self):
+        if "\x00" in self.endpoint or "\n" in self.endpoint or "\r" in self.endpoint:
+            raise ValueError("Invalid local endpoint")
+        if self.transport == "pipe":
+            import re
+            if not re.fullmatch(r"\\\\\.\\pipe\\software-factory-[0-9a-f]{20}", self.endpoint) or self.key_file is None:
+                raise ValueError("A local factory pipe and development key file are required")
+        elif not self.endpoint.startswith("/") or len(self.endpoint.encode()) > 100 or self.key_file is not None:
+            raise ValueError("Unix clients use an absolute socket path and OS peer identity")
+        return self
 
 
 class Criterion(StrictModel):

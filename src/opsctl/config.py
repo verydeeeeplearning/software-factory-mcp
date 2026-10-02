@@ -7,7 +7,7 @@ import yaml
 from pydantic import BaseModel, ValidationError
 
 from opsctl.errors import FactoryError
-from opsctl.models import Project, Settings
+from opsctl.models import ClientSettings, Project, Settings
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -40,6 +40,16 @@ def settings(path: Path) -> Settings:
     return result
 
 
+def client(path: Path) -> ClientSettings | Settings:
+    try:
+        result = load_model(path, ClientSettings)
+    except FactoryError:
+        return settings(path)  # Existing Windows development registrations remain compatible.
+    if result.key_file:
+        result.key_file = (path.resolve().parent / result.key_file).resolve()
+    return result
+
+
 def projects(config: Settings) -> dict[str, Project]:
     result: dict[str, Project] = {}
     for path in config.projects:
@@ -51,4 +61,3 @@ def projects(config: Settings) -> dict[str, Project]:
             raise FactoryError("INVALID_INPUT", "Duplicate project ID")
         result[project.project_id] = project
     return result
-

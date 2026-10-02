@@ -60,6 +60,20 @@ def main(argv=None) -> None:
     commands.add_parser("stop")
     commands.add_parser("pause")
     commands.add_parser("unpause")
+    for name in ("hermes-register", "hermes-unregister"):
+        command = commands.add_parser(name)
+        command.add_argument("--profile", type=Path, required=True)
+        command.add_argument("--mcp-executable", type=Path,
+                             default=Path(sys.executable).parent / ("factory-mcp.exe" if os.name == "nt" else "factory-mcp"))
+        command.add_argument("--client-config", type=Path)
+    service = commands.add_parser("macos-plist")
+    service.add_argument("destination", type=Path)
+    service.add_argument("--executable", required=True)
+    service.add_argument("--settings", required=True)
+    service.add_argument("--state", required=True)
+    service.add_argument("--user", required=True)
+    service.add_argument("--group", required=True)
+    service.add_argument("--home", required=True)
     backup = commands.add_parser("backup")
     backup.add_argument("destination", type=Path)
     backup.add_argument("--key-file", type=Path, required=True)
@@ -80,8 +94,18 @@ def main(argv=None) -> None:
         elif args.command == "restore":
             from opsctl.recovery import restore_backup
             result = restore_backup(args.source, args.destination, args.key_file)
+        elif args.command in {"hermes-register", "hermes-unregister"}:
+            from opsctl.install import register_hermes, unregister_hermes
+            action = register_hermes if args.command == "hermes-register" else unregister_hermes
+            result = action(args.config, args.profile, args.mcp_executable,
+                            args.client_config or args.config.with_name("client.yaml"))
+        elif args.command == "macos-plist":
+            from opsctl.install import write_macos_plist
+            result = write_macos_plist(args.destination, executable=args.executable, config_file=args.settings,
+                                       state_dir=args.state, engine_user=args.user, engine_group=args.group, engine_home=args.home)
         else:
-            config = configuration.settings(args.config)
+            config = (configuration.settings(args.config) if args.command in {"engine", "backup"}
+                      else configuration.client(args.config))
             if args.command == "engine":
                 Engine(config).run()
                 return

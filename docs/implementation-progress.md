@@ -1,12 +1,23 @@
 # Implementation progress
 
-Date: 2026-10-02. Goal remains active: implement the full approved plan. This file records evidence, not completion claims.
+Date: 2026-10-02. Implementation is paused at the user's request. The full approved plan remains the objective for a later resume. This file records evidence, not completion claims.
 
 ## User steering
 
 - Develop before connecting the Mac mini; final Mac connection and acceptance happen last.
 - Use the currently installed local Hermes Agent for tests.
 - Continue independent implementation while final environment integration remains pending.
+- Latest instruction: stop implementation here and continue later. No automatic continuation is authorized while paused.
+
+## Paused checkpoint
+
+- Saved connection-only MCP client settings and CLI registration/removal, preserving existing Hermes settings and evidence. Existing Hermes now uses `.factory/client.yaml`; it successfully discovered seven tools after the change.
+- Unix IPC uses OS peer identity without giving the client an engine-state key. Only the engine's OS identity may invoke operator controls. Windows remains authenticated Named Pipe development mode.
+- Added a generated non-root macOS launchd definition at `deploy/macos/com.software-factory.engine.plist`. It was parsed/checked on Windows, not installed or activated on a Mac.
+- Added cooperative Unix shutdown and cancellation-before-launch guards, plus bounded SQLite WAL startup contention handling.
+- Latest complete suite: 35 tests, 34 passed and 1 Unix-only shutdown test skipped on Windows. The latest source has not received a new wheel build after these edits.
+- The local test engine in session 25082 was stopped through IPC and its process exited with code 0. No live engine or coding worker from that session remains.
+- Resume from installation/service acceptance and surviving-process reconciliation. Actual coding, GitHub, macOS/container isolation, M3–M6 and full acceptance still remain as listed below. Do not reset exhausted runs or represent this checkpoint as a completed product.
 
 ## Verified progress
 
@@ -25,7 +36,7 @@ Date: 2026-10-02. Goal remains active: implement the full approved plan. This fi
 - Protected registered read-only verification files and enforced execution of all acceptance-criterion commands. Credential-bearing plans are quarantined before saving or sharing.
 - Added the official Claude adapter using its existing subscription authentication. The live account is authenticated but inference is paused by its weekly limit.
 - Implemented streaming authenticated encryption, consistent DB snapshots, commit bundles, checksummed artifacts, and guarded restore.
-- Package wheel builds successfully and contains all three migrations. The latest complete test run has 28 passing tests, including concurrent schema initialization, Windows Job Object cleanup, publication/approval boundaries, checkpoint recovery, and encrypted restoration of unpushed commits. Schema version 3 has explicit migrations and pre-upgrade snapshots.
+- The previous package wheel build succeeded and contained all three migrations. The latest source suite has 34 passing tests and one Unix-only skip; a wheel rebuild is pending after the latest source changes. Schema version 3 has explicit migrations and pre-upgrade snapshots.
 
 ## Current live acceptance
 
@@ -33,7 +44,7 @@ Synthetic projects `demo` and `demo-claude` are registered only for development 
 
 Live local Hermes evidence: doctor returned the real engine owner's random ID; plan enqueue returned a durable job ID; a plan with scoped context reached SUCCEEDED; start and resume returned QUEUED; code-edit denial correctly reached BLOCKED. None of these is evidence of a completed code edit or Draft PR.
 
-The latest live Hermes smokes discovered seven tools and called doctor/status. Returned engine identities matched separate IPC queries; evidence is saved locally in `.factory/hermes-shared-records-smoke.json` and `.factory/hermes-restart-pause-smoke.json`. The second smoke observed a new engine owner and `dispatch_paused=true` after an actual service restart. Dispatch was then unpaused. Current engine session: 25082, running the current source, with no active job at the checkpoint. Revalidate the handle before reuse. The registered MCP executable points to `.venv/Scripts/factory-mcp.exe`, with config `.factory/settings.yaml`. Every pre-existing Hermes setting was compared with its original backup and remains unchanged. Runtime profile overrides remain the explicit HERMES_HOME and HERMES_RUNTIME_DIR shown in README.
+Earlier live Hermes smokes called doctor/status and returned engine identities matching separate IPC queries; evidence remains in `.factory/hermes-shared-records-smoke.json` and `.factory/hermes-restart-pause-smoke.json`. The registered MCP executable points to `.venv/Scripts/factory-mcp.exe`, now with connection-only config `.factory/client.yaml`. Every pre-existing Hermes setting was compared with its original backup and remains unchanged. Engine session 25082 is stopped (exit code 0). Runtime profile overrides remain the explicit HERMES_HOME and HERMES_RUNTIME_DIR shown in README.
 
 ## Remaining implementation
 

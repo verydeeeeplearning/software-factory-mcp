@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import socket
+import stat
 import struct
 import threading
 from multiprocessing import AuthenticationError
@@ -13,19 +14,25 @@ from pathlib import Path
 from typing import Callable
 
 from opsctl.errors import FactoryError
-from opsctl.models import Settings
+from opsctl.models import ClientSettings, INPUTS, Settings
 
 MAX_MESSAGE = 65536
 
 
-def address(config: Settings) -> tuple[str, str]:
+def address(config: Settings | ClientSettings) -> tuple[str, str]:
+    if isinstance(config, ClientSettings):
+        return config.endpoint, "AF_PIPE" if config.transport == "pipe" else "AF_UNIX"
     if os.name == "nt":
         token = hashlib.sha256(str(config.state_dir).encode()).hexdigest()[:20]
         return rf"\\.\pipe\software-factory-{token}", "AF_PIPE"
     return str(config.socket_path or (config.state_dir / "engine.sock")), "AF_UNIX"
 
 
-def key_path(config: Settings) -> Path:
+def key_path(config: Settings | ClientSettings) -> Path:
+    if isinstance(config, ClientSettings):
+        if config.key_file is None:
+            raise FactoryError("NOT_AUTHORIZED", "Unix clients do not use an IPC key")
+        return config.key_file
     return config.state_dir / "ipc.key"
 
 
@@ -58,10 +65,10 @@ def peer_uid(fd: int) -> int:
         sock.detach()
 
 
-def call(config: Settings, method: str, arguments: dict, timeout: float = 10) -> dict:
+def call(config: Settings | ClientSettings, method: str, arguments: dict, timeout: float = 10) -> dict:
     endpoint, family = address(config)
     try:
-        key = key_path(config).read_bytes()
+        key = key_path(config).read_bytes() if family == "AF_PIPE" else None
         with Client(endpoint, family=family, authkey=key) as conn:
             data = json.dumps({"version": 1, "method": method, "arguments": arguments}).encode()
             if len(data) > MAX_MESSAGE:
@@ -81,18 +88,27 @@ class IPCServer:
         self.config, self.handler = config, handler
         self.stop = threading.Event()
         self.endpoint, self.family = address(config)
-        self.key = initialize_key(config)
+        self.key = initialize_key(config) if self.family == "AF_PIPE" else None
         self.listener: Listener | None = None
+        # ponytail: 16 simultaneous IPC readers; increase only after measured demand.
+        self.slots = threading.BoundedSemaphore(16)
 
     def start(self) -> None:
         if self.family == "AF_UNIX":
             path = Path(self.endpoint)
             if len(str(path).encode()) > 100:
                 raise FactoryError("INVALID_INPUT", "Unix socket path is too long")
+            if path.is_symlink():
+                raise FactoryError("NOT_AUTHORIZED", "Socket path cannot be a symlink")
             if path.exists():
+                metadata = path.stat()
+                if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.geteuid():
+                    raise FactoryError("CONFIG_CONFLICT", "Socket path is occupied by another object")
                 path.unlink()  # Engine lifetime lock is already held before this call.
         self.listener = Listener(self.endpoint, family=self.family, authkey=self.key)
         if self.family == "AF_UNIX":
+            if self.config.socket_gid is not None:
+                os.chown(self.endpoint, -1, self.config.socket_gid)
             Path(self.endpoint).chmod(0o660)
         threading.Thread(target=self._accept, daemon=True, name="factory-ipc").start()
 
@@ -100,23 +116,37 @@ class IPCServer:
         while not self.stop.is_set():
             try:
                 conn = self.listener.accept()
-                threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+                if self.slots.acquire(blocking=False):
+                    threading.Thread(target=self._bounded_serve, args=(conn,), daemon=True).start()
+                else:
+                    conn.close()
             except (OSError, EOFError, AuthenticationError):
                 if self.stop.is_set():
                     return
 
+    def _bounded_serve(self, conn):
+        try:
+            self._serve(conn)
+        finally:
+            self.slots.release()
+
     def _serve(self, conn) -> None:
         with conn:
             try:
-                if self.family == "AF_UNIX" and not self.config.development:
-                    if peer_uid(conn.fileno()) not in self.config.allowed_peer_uids:
+                uid = None
+                if self.family == "AF_UNIX":
+                    uid = peer_uid(conn.fileno())
+                    if uid not in {os.geteuid(), *self.config.allowed_peer_uids}:
                         raise FactoryError("NOT_AUTHORIZED", "IPC peer UID is not allowed")
                 if not conn.poll(5):
                     return
                 request = json.loads(conn.recv_bytes(MAX_MESSAGE))
                 if (not isinstance(request, dict) or set(request) != {"version", "method", "arguments"}
-                        or request["version"] != 1 or not isinstance(request["arguments"], dict)):
+                        or type(request["version"]) is not int or request["version"] != 1
+                        or not isinstance(request["method"], str) or not isinstance(request["arguments"], dict)):
                     raise FactoryError("INVALID_INPUT", "Invalid IPC envelope")
+                if uid is not None and request["method"] not in INPUTS and uid != os.geteuid():
+                    raise FactoryError("NOT_AUTHORIZED", "Operator controls require the engine's OS identity")
                 response = self.handler(request["method"], request["arguments"])
             except FactoryError as exc:
                 response = exc.result()

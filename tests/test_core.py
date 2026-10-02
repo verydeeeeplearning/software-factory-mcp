@@ -71,13 +71,14 @@ class CoreTests(unittest.TestCase):
         self.assertEqual("QUEUED", Store(backup).job(job["job_id"])["status"])
 
     def test_concurrent_initialization_does_not_reapply_or_downgrade_schema(self):
-        path = self.root / "concurrent" / "state.db"
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            stores = list(pool.map(lambda _: Store(path), range(4)))
-        for store in stores:
-            with store.transaction() as db:
-                self.assertEqual(3, db.execute("PRAGMA user_version").fetchone()[0])
-                self.assertEqual(1, db.execute("SELECT COUNT(*) FROM runtime_control").fetchone()[0])
+        for batch in range(8):
+            path = self.root / f"concurrent-{batch}" / "state.db"
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                stores = list(pool.map(lambda _: Store(path), range(4)))
+            for store in stores:
+                with store.transaction() as db:
+                    self.assertEqual(3, db.execute("PRAGMA user_version").fetchone()[0])
+                    self.assertEqual(1, db.execute("SELECT COUNT(*) FROM runtime_control").fetchone()[0])
 
     def test_plan_and_repeated_start_share_one_job(self):
         self.enqueue()
