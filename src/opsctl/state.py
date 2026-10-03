@@ -519,6 +519,12 @@ class Store:
         with closing(self.connect()) as db:
             return [row_data(x) for x in db.execute("SELECT * FROM jobs WHERE status IN ('RUNNING','VERIFYING','CANCEL_REQUESTED')")]
 
+    def projects_with_open_jobs(self) -> set[str]:
+        marks = ",".join("?" * len(TERMINAL))
+        with closing(self.connect()) as db:
+            rows = db.execute(f"SELECT DISTINCT project_id FROM jobs WHERE status NOT IN ({marks})", sorted(TERMINAL))
+            return {row[0] for row in rows}
+
     def pause_dispatch(self, paused: bool) -> None:
         self.set_runtime("dispatch_paused", paused)
 

@@ -23,7 +23,7 @@ Date: 2026-10-03 (Asia/Seoul). Work continues at the user's request. The full ap
 - Acceptance record per scenario: `docs/runbooks/acceptance.md`. New runbooks: notifications, install/upgrade/uninstall, council and parallel work, release, incidents and evaluation.
 - Wheel build contains migrations 001–008 and the new modules.
 - An independent code review of the new work reported 13 findings. Fixed with regression tests: a resumed Job blocked by its own stale Run's locks; unthrottled release polling; reconnected leases delayed by slow observers; pre-M3 `allowed_peer_uids` clients refused; Council Jobs not resumable after 60 seconds; possible second dispatch after a restore; an observer exception stopping the engine loop; false idempotency conflicts after a policy change; a late workflow run after `DISPATCH_UNCONFIRMED` (now quarantined until `release_resolve`); evaluation replay/canary races; recipient changes replaying history; incident reference URLs keeping query strings. Health checks now need two consecutive failures. Documented, not changed: any non-zero base exit counts as reproduction.
-- Latest complete suite: 94 tests, 93 passed and 1 Unix-only skip.
+- Latest complete suite: 122 tests, 120 passed and 2 Unix-only skips (2026-10-03, after ACP integration phases 1-3: live project reload, per-repository autonomy field and the origin-token HTTP bridge, plus verification hardening).
 
 ## Resumed progress
 

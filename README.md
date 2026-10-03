@@ -67,7 +67,10 @@ delegations:                        # lets this principal start plans without a 
 test_commands:                      # registered acceptance commands, run as argv without a shell
   - {id: unit, argv: [python, -m, pytest, -q], timeout_seconds: 600}
 worker: {provider: claude, executable: claude}   # or {provider: codex, executable: codex}
+autonomy: {level: 0, human_merge_required: false} # optional; level 0 ends at a verified Draft PR
 ```
+
+Every registered project can be targeted by `project_id`. `autonomy` records how far automation may go for that repository; only level 0 is accepted until a separate decision defines higher levels. Set `human_merge_required: true` when the repository's own rules reserve merging for people.
 
 ```bash
 opsctl --config "$HOME/.software-factory/settings.yaml" register "$HOME/.software-factory/my-app.yaml"
@@ -77,7 +80,13 @@ Without a `github` section, a verified result stays as a local checkpoint and th
 
 ### 4. Start the engine
 
-Run the engine in its own terminal and keep it running. Restart it after registering or changing a project.
+Run the engine in its own terminal and keep it running. After registering a project, apply it without a restart:
+
+```bash
+opsctl --config "$HOME/.software-factory/settings.yaml" reload
+```
+
+Reload validates every project file first and keeps the current set if any file is invalid. It refuses to remove a project that still has unfinished Jobs, and reports `restart_required` when settings other than the project list changed.
 
 ```bash
 factory-engine --config "$HOME/.software-factory/settings.yaml"
@@ -113,6 +122,14 @@ The equivalent `mcpServers` entry is:
 {"mcpServers": {"software-factory": {"command": "factory-mcp",
   "args": ["--config", "/absolute/path/.software-factory/settings.yaml"]}}}
 ```
+
+For production use behind the ACP gateway, run the HTTP bridge instead of registering the stdio server in a client. It serves the same seven tools over Streamable HTTP, accepts only requests carrying the gateway's origin token as `Authorization: Bearer`, refuses wildcard bind addresses, and forwards calls to the engine over the local IPC:
+
+```bash
+factory-bridge --config /absolute/path/client.yaml --token-file /absolute/path/origin.token --host 127.0.0.1 --port 8765
+```
+
+The token file must hold at least 32 characters and, on Unix, be readable by its owner only. Add `--allowed-host` for the Host header the gateway uses. See the [ACP integration decision](docs/decisions/acp-integration.md).
 
 ### 6. Use it
 
@@ -181,7 +198,7 @@ See [approval and publication operations](docs/runbooks/approval-and-publication
 
 ## Verification
 
-The latest suite ran 94 checks: 93 passed and one Unix-only shutdown test was skipped on Windows. It kills the actual native observer/engine process, reconnects the original coding/verifier Run, and executes a distinct final verification stage. It also covers later-task regressions, checkout mutation, lost remote responses, backup scheduling/retention and paused restore. Remote state and model output in these fixtures are explicit test doubles; live coding/PR acceptance remains unverified.
+The latest suite ran 122 checks: 120 passed and two Unix-only tests (shutdown, token file permissions) were skipped on Windows. It kills the actual native observer/engine process, reconnects the original coding/verifier Run, and executes a distinct final verification stage. It also covers later-task regressions, checkout mutation, lost remote responses, backup scheduling/retention and paused restore. Remote state and model output in these fixtures are explicit test doubles; live coding/PR acceptance remains unverified.
 
 Coding and verification use per-stage controller supervisors with persistent results. [Supervisor and restart operations](docs/runbooks/supervision-and-restart.md) describe receipt validation, lease fencing, and unconfirmed-resource blockers.
 

@@ -13,7 +13,11 @@ T = TypeVar("T", bound=BaseModel)
 
 
 def load_model(path: Path, model: type[T]) -> T:
-    if path.stat().st_size > 1_000_000:
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError as exc:
+        raise FactoryError("INVALID_INPUT", "Configuration file not found") from exc
+    if size > 1_000_000:
         raise FactoryError("INVALID_INPUT", "Configuration exceeds 1 MB")
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))

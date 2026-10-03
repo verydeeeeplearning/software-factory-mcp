@@ -35,6 +35,7 @@ from opsctl.models import (
     OPERATOR_ROLE_METHODS,
     TERMINAL,
     PlanResult,
+    Project,
     Settings,
 )
 from opsctl.policy import authorize, delegated, scope, validate_plan
@@ -47,8 +48,9 @@ NEXT_ACTIONS = {"REPRODUCTION_NOT_CONFIRMED": "provide_incident_evidence",
 
 
 class Engine:
-    def __init__(self, config: Settings):
+    def __init__(self, config: Settings, config_path: Path | None = None):
         self.config = config
+        self.config_path = config_path  # Lets operators reload the project set without a restart.
         if os.name == "nt" and not config.development:
             raise FactoryError("PLATFORM_NOT_ACCEPTED", "Windows requires explicit development mode")
         config.state_dir.mkdir(parents=True, exist_ok=True)
@@ -60,19 +62,44 @@ class Engine:
         self.owner = uuid4().hex
         self.last_approval_poll = 0.0
         self.active: dict[str, tuple[asyncio.Task, dict]] = {}
-        self.projects = configuration.projects(config)
+        self.projects = self.load_projects(config.projects)
         self.releases = Releases(self.store, config, self.project)
         self.incidents = Incidents(self.store, self.project)
         self.evaluation = Evaluations(self.store, self.project)
         for project in self.projects.values():
             self.store.register(project)
         for recipient in config.notifications:
-            for project_id in recipient.project_ids:
-                if project_id not in self.projects:
-                    raise FactoryError("INVALID_INPUT", "Notification recipient names an unregistered project")
-                if recipient.principal not in self.projects[project_id].read_principals:
-                    raise FactoryError("NOT_AUTHORIZED", "Notification recipient cannot read this project")
             self.store.sync_recipient(recipient.recipient_id, configuration.digest(recipient))
+
+    def load_projects(self, project_files: list[Path]) -> dict[str, Project]:
+        """Validate every project file and the recipients that depend on them before anything changes."""
+        loaded = configuration.projects(self.config.model_copy(update={"projects": project_files}))
+        for recipient in self.config.notifications:
+            for project_id in recipient.project_ids:
+                if project_id not in loaded:
+                    raise FactoryError("INVALID_INPUT", "Notification recipient names an unregistered project")
+                if recipient.principal not in loaded[project_id].read_principals:
+                    raise FactoryError("NOT_AUTHORIZED", "Notification recipient cannot read this project")
+        return loaded
+
+    def reload_projects(self) -> dict:
+        if self.config_path is None:
+            raise FactoryError("INVALID_STATE", "The engine was started without a settings file")
+        fresh = configuration.settings(self.config_path)
+        loaded = self.load_projects(fresh.projects)
+        removed = sorted(self.projects.keys() - loaded.keys())
+        busy = sorted(self.store.projects_with_open_jobs().intersection(removed))
+        if busy:
+            raise FactoryError("INVALID_STATE", "Projects with unfinished jobs cannot be removed: " + ", ".join(busy))
+        for project in loaded.values():
+            self.store.register(project)
+        added = sorted(loaded.keys() - self.projects.keys())
+        # Only the project set is applied live; other settings changes still need a restart.
+        restart_required = fresh.model_dump(exclude={"projects"}) != self.config.model_dump(exclude={"projects"})
+        self.config.projects = fresh.projects
+        self.projects = loaded
+        return {"schema_version": "1", "status": "RELOADED", "project_ids": sorted(loaded),
+                "added": added, "removed": removed, "restart_required": restart_required}
 
     def project(self, project_id: str, principal: str | None = None, *, operate: bool = False):
         current = configuration.projects(self.config)
@@ -140,6 +167,10 @@ class Engine:
                         if job["status"] != "CANCEL_REQUESTED":
                             self.store.cancel(job["job_id"], job["version"], "Emergency dispatch pause")
                 return {"schema_version": "1", "status": "PAUSED" if self.store.dispatch_paused() else "UNPAUSED"}
+            if method == "operator_reload_projects":
+                if arguments:
+                    raise FactoryError("INVALID_INPUT", "Reload takes no arguments")
+                return self.reload_projects()
             model = INPUTS.get(method) or OPERATOR_INPUTS.get(method)
             if model is None:
                 raise FactoryError("INVALID_INPUT", "Unknown engine method")
@@ -157,6 +188,7 @@ class Engine:
             "schema_version": "1", "status": "DEVELOPMENT" if self.config.development else "BLOCKED",
             "summary": "Engine is reachable", "package_version": __version__, "platform": platform.system(),
             "engine_owner": self.owner, "project_ids": [p.project_id for p in projects],
+            "autonomy": {p.project_id: p.autonomy.model_dump(mode="json") for p in projects},
             "engine_pid": os.getpid(),
             "disk_free_bytes": shutil.disk_usage(self.config.state_dir).free,
             "quota_status": "unknown",

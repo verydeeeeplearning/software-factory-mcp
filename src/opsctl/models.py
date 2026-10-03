@@ -213,9 +213,15 @@ class EvaluationConfig(StrictModel):
     max_regression: float = Field(default=0.0, ge=0, le=1)
 
 
+class AutonomyPolicy(StrictModel):
+    # Level 0 ends at a verified Draft PR. Higher levels (such as automatic merge) need their own ADR first.
+    level: Literal[0] = 0
+    human_merge_required: bool = False  # The repository's own rules reserve merging for people.
+
+
 class Project(StrictModel):
     omit_defaults = frozenset({"operate_principals", "contract_paths", "approval_policy", "reviewer", "release",
-                               "incidents", "evaluation"})
+                               "incidents", "evaluation", "autonomy"})
     schema_version: Literal["1"] = "1"
     project_id: Identifier
     repository: Path
@@ -237,6 +243,7 @@ class Project(StrictModel):
     release: ReleaseConfig | None = None
     incidents: IncidentConfig | None = None
     evaluation: EvaluationConfig | None = None
+    autonomy: AutonomyPolicy = Field(default_factory=AutonomyPolicy)
 
     @model_validator(mode="after")
     def registered_contract(self):

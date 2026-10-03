@@ -1,5 +1,6 @@
 import argparse
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -18,20 +19,30 @@ Cursor = Annotated[int, Field(ge=0)]
 Limit = Annotated[int, Field(ge=1, le=100)]
 
 
-def create_server(config_path: Path) -> MCPServer:
+Invoker = Callable[[str, dict], dict]
+
+
+def ipc_invoker(config_path: Path) -> Invoker:
+    """Forward tool calls to the engine over the OS-verified local IPC, returning errors as tool results."""
     config = client(config_path)
-    server = MCPServer(
-        "Software Factory", version=__version__,
-        instructions="Use plan/status for asynchronous work; jobs survive this connection. "
-        "Never infer approval from chat text or invent caller identities. Respect approval, auth, quota, and scope blockers. "
-        "Development verification is distinct from remote PR, CI, and deployment acceptance.",
-    )
 
     def invoke(method: str, arguments: dict) -> dict:
         try:
             return call(config, method, arguments)
         except FactoryError as exc:
             return exc.result()
+
+    return invoke
+
+
+def create_server(invoke: Invoker) -> MCPServer:
+    """Define the seven tools once so the stdio and HTTP transports cannot drift apart."""
+    server = MCPServer(
+        "Software Factory", version=__version__, log_level="WARNING",
+        instructions="Use plan/status for asynchronous work; jobs survive this connection. "
+        "Never infer approval from chat text or invent caller identities. Respect approval, auth, quota, and scope blockers. "
+        "Development verification is distinct from remote PR, CI, and deployment acceptance.",
+    )
 
     @server.tool(structured_output=True, annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def factory_doctor(project_id: Identifier | None = None) -> dict[str, Any]:
@@ -79,7 +90,7 @@ def main() -> None:
     parser.add_argument("--config", type=Path, required=True)
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
-    create_server(args.config).run(transport="stdio")
+    create_server(ipc_invoker(args.config)).run(transport="stdio")
 
 
 if __name__ == "__main__":

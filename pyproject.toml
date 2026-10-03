@@ -9,6 +9,7 @@ dependencies = [
   "PyYAML==6.0.3",
   "httpx==0.28.1",
   "PyJWT[crypto]==2.15.1",
+  "uvicorn==0.54.0",
   "pywin32==312; sys_platform == 'win32'",
 ]
 
@@ -16,6 +17,7 @@ dependencies = [
 opsctl = "opsctl.cli:main"
 factory-engine = "opsctl.cli:engine_main"
 factory-mcp = "opsctl.mcp_server:main"
+factory-bridge = "opsctl.bridge:main"
 
 [build-system]
 requires = ["hatchling>=1.27,<2"]

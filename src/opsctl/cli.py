@@ -42,7 +42,7 @@ def register(path: Path, project_file: Path) -> dict:
     temporary.write_text(yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False), encoding="utf-8")
     temporary.replace(path)
     return {"status": "REGISTERED", "project_file": str(project_file.resolve()),
-            "next_action": "Restart engine to register the updated project set"}
+            "next_action": "Run opsctl reload, or restart the engine, to apply the updated project set"}
 
 
 def main(argv=None) -> None:
@@ -58,6 +58,7 @@ def main(argv=None) -> None:
     registered = commands.add_parser("register")
     registered.add_argument("project_file", type=Path)
     commands.add_parser("stop")
+    commands.add_parser("reload")
     commands.add_parser("pause")
     commands.add_parser("unpause")
     for name in ("hermes-register", "hermes-unregister"):
@@ -140,7 +141,7 @@ def main(argv=None) -> None:
             config = (configuration.settings(args.config) if args.command in {"engine", "backup"}
                       else configuration.client(args.config))
             if args.command == "engine":
-                Engine(config).run()
+                Engine(config, config_path=args.config.resolve()).run()
                 return
             if args.command == "doctor":
                 try:
@@ -158,6 +159,8 @@ def main(argv=None) -> None:
                                        args.destination, args.key_file)
             elif args.command == "stop":
                 result = call(config, "operator_stop", {})
+            elif args.command == "reload":
+                result = call(config, "operator_reload_projects", {})
             elif args.command in {"pause", "unpause"}:
                 result = call(config, "operator_" + args.command, {})
             else:
