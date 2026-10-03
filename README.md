@@ -25,6 +25,107 @@ Release, incident and evaluation methods are operator IPC methods (`opsctl call 
 
 Work continues at the user's request. See [implementation progress](docs/implementation-progress.md) for runtime handles and remaining work, and the [acceptance record](docs/runbooks/acceptance.md) for the status of each first-release scenario.
 
+## Quick start
+
+This path runs the engine on one machine in development mode. The engine refuses to execute coding Runs outside development mode until the macOS/container isolation acceptance is complete, so every current installation uses `--development`.
+
+Requirements: Python 3.12, [uv](https://docs.astral.sh/uv/), Git, and the worker CLI you register (Codex CLI or Claude Code), already signed in with its own subscription.
+
+### 1. Install the package
+
+```bash
+uv tool install git+https://github.com/verydeeeeplearning/software-factory-mcp.git
+```
+
+This installs three commands: `opsctl` (operator CLI), `factory-engine` (the durable engine) and `factory-mcp` (the stdio MCP adapter). The repository is private, so the installing machine's Git needs read access. Upgrade later with `uv tool upgrade software-factory-mcp`, after reading [upgrade operations](docs/runbooks/install-upgrade-uninstall.md).
+
+### 2. Create the engine settings
+
+`opsctl` reads `.factory/settings.yaml` in the current directory unless `--config` is given. Keep one fixed location and pass it to every command:
+
+```bash
+opsctl --config "$HOME/.software-factory/settings.yaml" init --development
+```
+
+Engine state (database, artifacts, private worktrees) is created in `state/` next to the settings file.
+
+### 3. Register a project
+
+Create a project file, for example `$HOME/.software-factory/my-app.yaml`. Relative paths in it resolve from the file's directory.
+
+```yaml
+schema_version: "1"
+project_id: my-app
+repository: C:/src/my-app           # local Git checkout with a committed base branch
+base_branch: main
+allowed_paths: ["src/**", "tests/**"]
+read_principals: [local-operator]   # the principal written by init
+delegations:                        # lets this principal start plans without a GitHub approval
+  - principal: local-operator
+    allowed_paths: ["src/**", "tests/**"]
+    expires_at: "2026-12-31T00:00:00Z"
+test_commands:                      # registered acceptance commands, run as argv without a shell
+  - {id: unit, argv: [python, -m, pytest, -q], timeout_seconds: 600}
+worker: {provider: claude, executable: claude}   # or {provider: codex, executable: codex}
+```
+
+```bash
+opsctl --config "$HOME/.software-factory/settings.yaml" register "$HOME/.software-factory/my-app.yaml"
+```
+
+Without a `github` section, a verified result stays as a local checkpoint and the Job ends `SUCCEEDED` with `review_evidence`. Plan Issues, GitHub approvals and Draft PRs need a GitHub App; see [approval and publication operations](docs/runbooks/approval-and-publication.md).
+
+### 4. Start the engine
+
+Run the engine in its own terminal and keep it running. Restart it after registering or changing a project.
+
+```bash
+factory-engine --config "$HOME/.software-factory/settings.yaml"
+```
+
+From another terminal, check that it answers:
+
+```bash
+opsctl --config "$HOME/.software-factory/settings.yaml" doctor --project my-app
+```
+
+A development engine reports `DEVELOPMENT` with the isolation blocker; a missing worker sign-in or project problem appears in the same report.
+
+### 5. Connect an MCP client
+
+The MCP adapter only forwards tool calls to the running engine. It never opens the database.
+
+For Hermes, register the server in the profile. This writes a connection-only `client.yaml` next to the settings and adds a `software_factory` entry while preserving the rest of the profile:
+
+```bash
+opsctl --config "$HOME/.software-factory/settings.yaml" hermes-register --profile "$HOME/.hermes/config.yaml"
+```
+
+For Claude Code or another stdio MCP client, start `factory-mcp` with an absolute path to `client.yaml` (or, in Windows development mode, to the settings file itself):
+
+```bash
+claude mcp add software-factory -- factory-mcp --config /absolute/path/.software-factory/settings.yaml
+```
+
+The equivalent `mcpServers` entry is:
+
+```json
+{"mcpServers": {"software-factory": {"command": "factory-mcp",
+  "args": ["--config", "/absolute/path/.software-factory/settings.yaml"]}}}
+```
+
+### 6. Use it
+
+Ask the agent to call the tools in this order:
+
+1. `factory_doctor`: confirm the engine identity and blockers.
+2. `factory_plan`: create an immutable plan for `my-app` from an objective.
+3. `factory_start`: start the returned plan (the delegation above authorizes it).
+4. `factory_status` and `factory_evidence`: follow progress and read verified evidence.
+5. `factory_cancel` or `factory_resume` when needed.
+
+Stop the engine with `opsctl --config "$HOME/.software-factory/settings.yaml" stop`. Queued work survives a restart. Release, incident and evaluation methods are operator commands (`opsctl call ...`), described in the runbooks under [docs/runbooks](docs/runbooks).
+
 ## Local development
 
 ```powershell
