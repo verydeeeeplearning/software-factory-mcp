@@ -192,4 +192,6 @@ tests/
 - `_DELETE_REVIEW/20261003-232745/candidates/`의 7개 파일(MANIFEST M-001~M-007)을 영구 삭제했다. 이 파일은 원래 untracked였으므로 Git 이력에도 남지 않으며 복원할 수 없다. 원래 내용의 SHA-256은 MANIFEST.csv에 남아 있다. 6절의 1번 항목은 이 조치로 해결되었다.
 - `originals/`는 삭제하지 않았다. 이 폴더는 삭제 후보가 아닌 복원 자료이기 때문이다. 다만 편집 전 원본은 커밋 `5e2bab2`의 Git 이력에도 있으므로, 이번 정리를 커밋한 뒤에는 사람이 폴더 보존 여부를 결정할 수 있다.
 - HOLD 항목(`.factory/`, `acceptance-local/`, `.web/_verify/`)은 삭제 근거가 확인되지 않았으므로 삭제하지 않았다.
-- 커밋에는 `.gitignore`, `README.md`, `pyproject.toml`, `AGENTS.md`, `docs/maintenance/`만 포함했다. 사용자 문서 `docs/reviews/`와 `_DELETE_REVIEW/`는 커밋하지 않았다.
+- 커밋에는 `.gitignore`, `README.md`, `pyproject.toml`, `AGENTS.md`, `docs/maintenance/`만 포함했다. 사용자 문서 `docs/reviews/`와 `_DELETE_REVIEW/`는 커밋하지 않았다. 이 결과는 커밋 `5b50104`이다.
+- 이후 사용자가 `_DELETE_REVIEW/` 폴더 삭제를 요청했다. 따라서 남아 있던 `README.md`와 `originals/`의 편집 전 원본 2개를 포함해 폴더 전체를 영구 삭제했다. 이 폴더는 untracked였으므로 Git 이력에 남지 않는다. 다만 편집 전 원본은 커밋 `5e2bab2`에 있으므로, [RESTORE.md](RESTORE.md)의 복원 방법을 Git 이력 기준으로 고쳤다.
+- `pyproject.toml`의 sdist 제외 규칙 `/_DELETE_REVIEW`는 남겨 두었다. 대상 폴더가 없으면 이 규칙은 빌드에 영향을 주지 않으며, 다음 정리 작업에서 같은 폴더를 다시 사용할 수 있다.
