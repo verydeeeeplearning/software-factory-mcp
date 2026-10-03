@@ -1,0 +1,613 @@
+[
+  {
+    "schema_version": "1.0",
+    "lens_id": "saas-tenant-isolation",
+    "display_name": "AWS SaaS 테넌트 격리 렌즈 (silo·pool·bridge, 신원 기반 범위 제한)",
+    "subject": "AWS 공식 백서 'SaaS Tenant Isolation Strategies'(2020)와 'SaaS Architecture Fundamentals'의 테넌트 격리 서술에서 추출한 evidence lens. 결정 사례는 백서가 제시하는 참조 아키텍처 선택이며 특정 기업의 실사례가 아니다.",
+    "scope": [
+      "multi-tenant-saas",
+      "tenant-isolation",
+      "authorization",
+      "cloud-architecture"
+    ],
+    "principles": [
+      {
+        "id": "p1",
+        "claim": "백서는 인증·인가를 격리와 구분한다. 사용자가 인증·인가를 통과해도 다른 테넌트의 자원에 접근할 수 있으므로 격리는 별도 구성요소로 적용해야 한다고 서술한다.",
+        "source_ids": [
+          "s1",
+          "s2"
+        ],
+        "confidence": "high"
+      },
+      {
+        "id": "p2",
+        "claim": "백서는 테넌트 격리를 현재 테넌트의 컨텍스트로 접근 가능한 자원을 제한하는 일로 정의한다. 인증 시 얻은 테넌트 컨텍스트(테넌트 바인딩과 격리 정책)가 모든 후속 상호작용에 전달되어 하위 요소가 자원 범위를 정한다.",
+        "source_ids": [
+          "s1",
+          "s2"
+        ],
+        "confidence": "high"
+      },
+      {
+        "id": "p3",
+        "claim": "백서는 격리를 자원 분리와 동일시하지 말라고 한다. 자원을 공유하는 환경에서도 런타임에 적용되는 정책으로 논리적 격리를 달성할 수 있다. 다만 일부 고규제 도메인은 테넌트별 전용 데이터베이스 같은 특정 격리를 요구해 정책 기반 방식으로 부족할 수 있다고 명시한다.",
+        "source_ids": [
+          "s2"
+        ],
+        "confidence": "high"
+      },
+      {
+        "id": "p4",
+        "claim": "백서는 격리 집행을 서비스 개발자 개인에게 맡기지 말고, 격리 규칙을 적용하는 공유 메커니즘(개발자 시야 밖)으로 자원 접근 범위를 통제하라고 한다. 개발자가 의도치 않게 테넌트 경계를 넘을 수 있다는 가정에서 나온 규칙이다.",
+        "source_ids": [
+          "s2"
+        ],
+        "confidence": "high"
+      },
+      {
+        "id": "p5",
+        "claim": "백서는 silo를 전부 아니면 전무의 선택으로 보지 않는다. 자원·계층별로 silo와 pool을 섞는 bridge 모델을 허용하고, silo의 부담은 실제 필요한 곳에서만 지라고 서술한다.",
+        "source_ids": [
+          "s2",
+          "s3"
+        ],
+        "confidence": "high"
+      }
+    ],
+    "decisions": [
+      {
+        "id": "d1-pool-runtime-scoped-credentials",
+        "context": "풀(pool) 모델의 마이크로서비스는 모든 테넌트를 처리하므로 넓은 IAM 범위로 배포된다. 컴퓨트 노드의 IAM 프로필을 상속하는 방식으로는 테넌트별 범위를 좁힐 수 없다.",
+        "options": [
+          "풀 서비스에 모든 테넌트를 허용하는 넓은 권한을 두고 애플리케이션 코드가 알아서 필터링한다.",
+          "요청마다 격리 관리자(isolation manager)에게 현재 테넌트 범위의 자격 증명을 받아 그 자격 증명으로만 하위 자원에 접근한다."
+        ],
+        "observed_decision": "백서의 Figure 14 흐름: 테넌트 온보딩 시 테넌트별 IAM 정책을 만들고, 서비스는 요청마다 격리 관리자에게 테넌트 범위 자격 증명을 요청해 그것으로 데이터베이스에 접근한다. 서비스가 자원 접근 전에 항상 새 자격 증명을 얻는다는 합의된 관례로 적용한다.",
+        "outcome": "백서는 이 방식에서 마이크로서비스 코드가 다른 테넌트 자원에 접근하지 못한다고 서술한다. 같은 백서가 단점도 적는다: 테넌트·정책 수가 많으면 IAM 서비스 한도를 넘거나 정책 관리가 어려워질 수 있다.",
+        "source_ids": [
+          "s2"
+        ],
+        "limits": "백서가 제시한 개념적 참조 흐름이며 특정 회사의 운영 결과나 측정값이 아니다. 어느 AWS 서비스 조합에서나 같은 효과가 난다고 일반화할 수 없다."
+      },
+      {
+        "id": "d2-dynamic-policy-generation",
+        "context": "테넌트별 IAM 정책이 테넌트 수에 따라 늘면서 IAM 한도와 관리 부담이 문제가 될 수 있다.",
+        "options": [
+          "테넌트마다 IAM 정책을 IAM에 저장해 관리한다.",
+          "정책 템플릿에 현재 테넌트 컨텍스트(예: 테이블 이름, DynamoDB 선두 키 조건의 테넌트 식별자)를 런타임에 채워 정책을 만들고 범위가 제한된 토큰을 발급한다."
+        ],
+        "observed_decision": "백서는 후자를 대안으로 설명한다: 토큰 자동 발급기(token vending machine)가 사전 정의된 템플릿을 불러 테넌트 컨텍스트를 채우고 그 정책으로 범위 제한 토큰을 반환한다.",
+        "outcome": "백서가 적은 장점은 테넌트별 개별 정책이 없어 격리 정책 변경 경로가 단순해지고 템플릿의 버전 관리·배포를 자체 파이프라인으로 소유한다는 점이다. 단점은 템플릿이 격리 요구를 실제로 강제하는지 보증할 책임이 제공자에게 온다는 점이다.",
+        "source_ids": [
+          "s2"
+        ],
+        "limits": "참조 설계 서술이며 채택 사례·성능·침해 방지율의 실측이 없다. 템플릿 오류가 곧 격리 실패가 되므로 검증 책임이 커진다는 점이 백서 본문에 있다."
+      },
+      {
+        "id": "d3-tier-based-silo-for-premium",
+        "context": "풀 환경의 테넌트(예: 실버 티어)와 완전 전용 환경을 요구하는 테넌트가 공존한다.",
+        "options": [
+          "모든 테넌트를 풀에 둔다.",
+          "모든 테넌트를 silo로 둔다.",
+          "풀을 기본으로 하되 전용 환경을 요구하는 테넌트에게 프리미엄 티어로 silo를 제공한다."
+        ],
+        "observed_decision": "백서의 예시는 풀에 실버 티어를 두고, 전용 환경을 요구한 테넌트에게는 훨씬 높은 가격의 프리미엄 silo 티어를 제공한다. silo 테넌트도 풀과 같은 버전을 실행하게 해 단일 창으로 운영하고, silo 환경은 한 테넌트를 위한 풀 환경의 복제본이 된다.",
+        "outcome": "백서가 서술하는 근거: silo는 규제 환경 대응, noisy neighbor 회피, 테넌트별 비용 추적, 장애 반경 제한에 유리하다. 반대로 silo 테넌트가 너무 많아지면 완전 silo 모델로 되돌아가 그 비용과 운영 부담을 떠안는다고 경고한다.",
+        "source_ids": [
+          "s2"
+        ],
+        "limits": "가격·티어 구성은 백서의 예시 시나리오다. 실제 전환율이나 매출 영향은 원문에 없다."
+      },
+      {
+        "id": "d4-per-service-mixed-isolation",
+        "context": "한 SaaS 안에서 서비스마다 격리 요구가 다르다(규정, noisy neighbor 등).",
+        "options": [
+          "전 서비스를 같은 모델로 통일한다.",
+          "서비스·계층별로 다른 모델을 적용한다."
+        ],
+        "observed_decision": "백서의 Figure 9 예시: product 서비스는 컴퓨트·스토리지 모두 풀, order 서비스는 테넌트 1~3이 풀을 쓰고 테넌트 4·5는 전용 컴퓨트·스토리지, account 서비스는 컴퓨트는 공유하고 테넌트별 전용 데이터베이스만 둔다.",
+        "outcome": "백서는 요구가 한정된 부분(일부 스토리지·처리)에 있는 경우가 많아 그 부분만 silo로 두고 나머지는 풀의 효율을 얻을 수 있다고 설명한다.",
+        "source_ids": [
+          "s2",
+          "s3"
+        ],
+        "limits": "개념적 예시이며 이 결정에 따른 비용·사고 실적 데이터는 원문에 없다."
+      }
+    ],
+    "counterexamples": [
+      "백서는 고규제 산업에서 테넌트마다 자체 데이터베이스를 요구할 수 있고, 그 경우 공유·정책 기반 격리는 부족할 수 있다고 인정한다.",
+      "백서는 풀 모델의 단점으로 noisy neighbor, 테넌트별 비용 추적의 어려움, 장애가 전 테넌트에 번지는 blast radius, 규제 환경의 compliance 저항을 든다.",
+      "백서는 프리미엄 silo 테넌트가 많아지면 사실상 완전 silo 모델이 되어 그 부담을 진다고 경고한다.",
+      "AWS 문서 페이지는 이 백서가 역사적 참고용이며 일부 내용이 낡았을 수 있다고 표시한다."
+    ],
+    "review_contract": {
+      "questions": [
+        "인증·인가와 별개로 테넌트 격리를 집행하는 구성요소가 어디에 있는가?",
+        "테넌트 컨텍스트가 인증 시점부터 자원 접근 시점까지 어떻게 전달되고 누가 그것을 자원 범위로 바꾸는가?",
+        "격리 집행이 개별 개발자의 코드 습관에 의존하지 않고 공유 메커니즘에 있는가?",
+        "silo가 필요한 테넌트·서비스는 어디까지이며, 그 근거가 규정·성능·비용 중 무엇인가?"
+      ],
+      "required_evidence": [
+        "isolation_enforcement_point",
+        "tenant_context_propagation",
+        "silo_pool_choice_rationale",
+        "cross_tenant_test_or_unknown"
+      ],
+      "abstain_when": [
+        "단일 테넌트 시스템이거나 테넌트 간 데이터·자원 공유가 없는 결정",
+        "테넌트 격리와 무관한 일반 인증 UX 결정"
+      ]
+    },
+    "sources": [
+      {
+        "id": "s1",
+        "url": "https://docs.aws.amazon.com/whitepapers/latest/saas-architecture-fundamentals/tenant-isolation.html",
+        "title": "SaaS Architecture Fundamentals: Tenant isolation",
+        "source_type": "primary",
+        "published": "undated"
+      },
+      {
+        "id": "s2",
+        "url": "https://d1.awsstatic.com/whitepapers/saas-tenant-isolation-strategies.pdf",
+        "title": "SaaS Tenant Isolation Strategies: Isolating Resources in a Multi-Tenant Environment",
+        "source_type": "primary",
+        "published": "2020-08"
+      },
+      {
+        "id": "s3",
+        "url": "https://docs.aws.amazon.com/whitepapers/latest/saas-tenant-isolation-strategies/the-bridge-model.html",
+        "title": "The bridge model - SaaS Tenant Isolation Strategies",
+        "source_type": "primary",
+        "published": "undated"
+      }
+    ]
+  },
+  {
+    "schema_version": "1.0",
+    "lens_id": "llm-agent-excessive-agency",
+    "display_name": "LLM 에이전트 과잉 권한·프롬프트 인젝션 렌즈",
+    "subject": "OWASP Top 10 for LLM Applications 2025(LLM01, LLM06), Simon Willison의 lethal trifecta 글, Google DeepMind 등의 CaMeL 논문, Anthropic 공개 글과 공개 인젝션 사고에서 추출한 evidence lens",
+    "scope": [
+      "llm-agents",
+      "prompt-injection",
+      "least-privilege",
+      "data-exfiltration",
+      "tool-use"
+    ],
+    "principles": [
+      {
+        "id": "p1",
+        "claim": "OWASP LLM06은 Excessive Agency의 근본 원인을 과도한 기능, 과도한 권한, 과도한 자율성 중 하나 이상으로 본다. 모델 출력이 예상 밖이거나 조작되었을 때 해로운 행동이 실행되는 취약점이며 그 원인이 무엇이든 성립한다.",
+        "source_ids": [
+          "s1"
+        ],
+        "confidence": "high"
+      },
+      {
+        "id": "p2",
+        "claim": "OWASP LLM06의 예방책은 확장(도구)과 그 기능의 최소화, 셸·URL 가져오기 같은 개방형 확장 회피, 확장 권한의 최소화, 사용자 보안 컨텍스트에서의 실행, 고영향 행동의 사람 승인, 하위 시스템에서의 인가 구현이다.",
+        "source_ids": [
+          "s1"
+        ],
+        "confidence": "high"
+      },
+      {
+        "id": "p3",
+        "claim": "Willison은 에이전트가 (1) 개인 데이터 접근 (2) 신뢰할 수 없는 콘텐츠 노출 (3) 데이터를 빼낼 수 있는 외부 통신 능력을 모두 가지면 공격자가 쉽게 데이터를 빼낼 수 있다고 주장한다. 안전한 방법은 세 조합을 피하는 것이라고 쓴다.",
+        "source_ids": [
+          "s2"
+        ],
+        "confidence": "high"
+      },
+      {
+        "id": "p4",
+        "claim": "LLM은 지시의 출처에 따라 중요도를 구별하지 못한다는 것이 문제의 전제다. OWASP LLM01은 RAG와 파인튜닝이 프롬프트 인젝션을 완전히 완화하지 않는다고 서술하고, Willison은 가드레일 제품의 95% 탐지는 웹 보안에서 낙제라고 쓰며 100% 신뢰할 방법을 모른다고 한다. Anthropic도 어떤 브라우저 에이전트도 인젝션에서 자유롭지 않다고 쓴다.",
+        "source_ids": [
+          "s2",
+          "s3",
+          "s5"
+        ],
+        "confidence": "high"
+      },
+      {
+        "id": "p5",
+        "claim": "CaMeL 논문과 Willison의 설계 패턴 글은 탐지 대신 구조로 막는 방향을 제시한다: 신뢰된 질의에서 제어·데이터 흐름을 추출해 신뢰 못 할 데이터가 프로그램 흐름에 영향을 주지 못하게 하고, capability로 도구 호출 시점에 유출 경로를 정책으로 막는다. 요지는 신뢰 못 할 입력을 읽은 에이전트는 그 입력이 결과적 행동을 일으킬 수 없게 제한되어야 한다는 것이다.",
+        "source_ids": [
+          "s4",
+          "s6"
+        ],
+        "confidence": "medium"
+      }
+    ],
+    "decisions": [
+      {
+        "id": "d1-bard-image-exfil-fix",
+        "context": "Google Bard는 마크다운 이미지를 렌더링했다. 연구자는 악성 Google Doc의 지시로 대화 내용을 이미지 URL 쿼리에 실어 공격자 서버로 보내게 했고, CSP가 허용한 googleusercontent.com 도메인의 Apps Script 엔드포인트로 CSP 제한을 우회했다.",
+        "options": [
+          "CSP를 수정해 허용 도메인을 줄인다.",
+          "URL에 데이터가 삽입되는 것을 걸러내는 필터를 둔다.",
+          "이미지 렌더링 자체를 끈다."
+        ],
+        "observed_decision": "연구자 보고에 따르면 2023-09-19에 Google 취약점 프로그램에 제보되어 2023-10-19에 수정 확인을 받았다. 글쓴이는 CSP는 바뀌지 않았고 이미지는 계속 렌더링되어, URL에 데이터를 넣는 것을 막는 필터가 들어간 것으로 보인다고 추정한다.",
+        "outcome": "원문 기준 결과: 보고 후 약 30일 만에 수정이 확인됐다. Willison은 같은 계열 사고가 여러 제품에서 반복됐고 대부분 벤더가 유출 경로를 잠가 빠르게 고쳤다고 쓴다.",
+        "source_ids": [
+          "s7",
+          "s2"
+        ],
+        "limits": "Google의 실제 수정 내용은 공개되지 않았고 위 서술은 연구자의 추정이다. 선택지는 원문이 명시한 목록이 아니라 카드 작성자가 정리한 가능한 대안이며, 그중 어느 것이 검토됐는지는 확인되지 않는다. 수정 후 우회 가능성은 원문이 검증하지 않는다."
+      },
+      {
+        "id": "d2-claude-in-chrome-layered-mitigations",
+        "context": "Anthropic은 브라우저를 조작하는 Claude를 제한 베타로 내기 전에 프롬프트 인젝션 위험을 평가했다. 완화 없는 브라우저 사용에서 표적 공격 성공률이 23.6%였다.",
+        "options": [
+          "완화 없이 출시한다.",
+          "사이트 권한, 고위험 행동 확인, 시스템 프롬프트 개선, 위험 사이트 범주 차단, 분류기를 겹쳐 적용하고 출시를 제한한다."
+        ],
+        "observed_decision": "Anthropic은 사이트 수준 권한과 고위험 행동 확인, 민감 데이터 처리 지침이 담긴 시스템 프롬프트, 금융·성인·불법복제 등 고위험 범주 차단, 의심스러운 지시와 비정상적 데이터 접근을 찾는 분류기를 적용하고 제한 베타로 출시했다.",
+        "outcome": "123개 테스트 케이스(29개 공격 시나리오)에서 자율 모드 공격 성공률이 23.6%에서 11.2%로 줄었다. 브라우저 특화 공격 4종 세트는 35.7%에서 0%였다. 이후 2025-11-24 글은 약 1% 성공률도 의미 있는 위험이며 어떤 브라우저 에이전트도 면역이 아니라고 쓴다.",
+        "source_ids": [
+          "s5",
+          "s8"
+        ],
+        "limits": "수치는 Anthropic 자체 평가이며 독립 검증이 아니다. 글은 실세계 브라우징 복잡성을 내부 테스트로 재현할 수 없고 새 공격 벡터 발굴이 남았다고 인정한다. 선택지 중 완화 없는 출시는 작성자가 대비용으로 세운 가정이다."
+      },
+      {
+        "id": "d3-camel-design-over-detection",
+        "context": "LLM 에이전트가 신뢰 못 할 데이터를 처리할 때 모델 자체의 인젝션 저항에 의존하는 방어는 모델이 취약할 수 있다는 한계가 있다.",
+        "options": [
+          "모델 훈련·프롬프트·탐지기로 인젝션을 줄인다.",
+          "모델을 신뢰하지 않는 시스템 계층을 둔다: 신뢰된 질의의 제어·데이터 흐름을 분리하고 capability로 도구 호출 정책을 강제한다."
+        ],
+        "observed_decision": "CaMeL 논문(Google, Google DeepMind, ETH Zurich)은 후자를 택해 신뢰된 질의에서 제어·데이터 흐름을 명시적으로 추출하고 capability로 승인되지 않은 데이터 흐름을 통한 유출을 막는 계층을 제안했다.",
+        "outcome": "AgentDojo 벤치마크에서 작업의 77%를 증명 가능한 보안으로 해결했고 방어 없는 시스템은 84%였다.",
+        "source_ids": [
+          "s4"
+        ],
+        "limits": "벤치마크 결과이며 실서비스 배포 결과가 아니다. 보안 대 작업 완료율의 교환(77% 대 84%)이 있고, 논문 안에서 보장되는 범위는 위협 모델 가정에 의존한다."
+      }
+    ],
+    "counterexamples": [
+      "Willison은 GitHub 공식 MCP 서버 사례를 한 도구가 공개 이슈 읽기(공격자 입력), 비공개 저장소 접근, PR 생성(유출 경로)을 모두 갖춘 예로 든다. 악성 이슈로 비공개 저장소 이름이 PR로 유출됐다. 해당 글에는 벤더 대응이 적혀 있지 않고 글쓴이도 최선의 해결책을 모른다고 쓴다.",
+      "Willison은 사용자가 도구를 직접 조합하는 경우 벤더가 보호해 줄 수 없다고 쓴다. 벤더 수정이 개별 유출 경로를 막아도 조합 위험은 남는다.",
+      "Anthropic은 인젝션 공격 성공률이 1%여도 의미 있는 위험이라고 쓰며, 완화가 문제를 해결했다고 주장하지 않는다.",
+      "OWASP LLM06의 시나리오에서 읽기 전용 확장, 제한된 OAuth 범위, 전송 전 수동 승인으로 완화되는 이메일 비서처럼, 기능이 필요한 만큼으로 줄어들면 위험은 낮아진다."
+    ],
+    "review_contract": {
+      "questions": [
+        "이 에이전트는 개인 데이터 접근, 신뢰 못 할 콘텐츠 노출, 외부 통신 세 능력을 동시에 갖는가? 하나를 제거할 수 있는가?",
+        "각 도구의 기능·권한·자율성이 과업에 필요한 최소인가? 고영향 행동에 사람 승인이나 하위 시스템 인가가 있는가?",
+        "유출 경로(이미지 렌더링, HTTP 요청, 링크, PR 생성 등)가 열거되고 차단됐는가?",
+        "방어가 모델·프롬프트·탐지기의 확률적 성능에만 의존하는가, 구조적 제약이 있는가?"
+      ],
+      "required_evidence": [
+        "tool_capability_inventory",
+        "untrusted_input_sources",
+        "egress_channels",
+        "human_approval_points",
+        "structural_vs_probabilistic_defense"
+      ],
+      "abstain_when": [
+        "LLM이 도구·외부 행동 없이 텍스트만 생성하는 사용",
+        "모델 정확도·품질 평가처럼 인젝션·권한과 무관한 결정"
+      ]
+    },
+    "sources": [
+      {
+        "id": "s1",
+        "url": "https://genai.owasp.org/llmrisk/llm062025-excessive-agency/",
+        "title": "LLM06:2025 Excessive Agency - OWASP Gen AI Security Project",
+        "source_type": "primary",
+        "published": "2025"
+      },
+      {
+        "id": "s2",
+        "url": "https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/",
+        "title": "The lethal trifecta for AI agents: private data, untrusted content, and external communication",
+        "source_type": "primary",
+        "published": "2025-06-16"
+      },
+      {
+        "id": "s3",
+        "url": "https://genai.owasp.org/llmrisk/llm01-prompt-injection/",
+        "title": "LLM01:2025 Prompt Injection - OWASP Gen AI Security Project",
+        "source_type": "primary",
+        "published": "2025"
+      },
+      {
+        "id": "s4",
+        "url": "https://arxiv.org/abs/2503.18813",
+        "title": "Defeating Prompt Injections by Design (CaMeL)",
+        "source_type": "primary",
+        "published": "2025-03"
+      },
+      {
+        "id": "s5",
+        "url": "https://claude.com/blog/claude-for-chrome",
+        "title": "Piloting Claude for Chrome (Anthropic)",
+        "source_type": "primary",
+        "published": "2025-08-25"
+      },
+      {
+        "id": "s6",
+        "url": "https://simonwillison.net/2025/Jun/13/prompt-injection-design-patterns/",
+        "title": "Design Patterns for Securing LLM Agents against Prompt Injections",
+        "source_type": "secondary",
+        "published": "2025-06-13"
+      },
+      {
+        "id": "s7",
+        "url": "https://embracethered.com/blog/posts/2023/google-bard-data-exfiltration/",
+        "title": "Hacking Google Bard - From Prompt Injection to Data Exfiltration (Embrace The Red)",
+        "source_type": "secondary",
+        "published": "2023-11-03"
+      },
+      {
+        "id": "s8",
+        "url": "https://www.anthropic.com/research/prompt-injection-defenses",
+        "title": "Mitigating the risk of prompt injections in browser use (Anthropic)",
+        "source_type": "primary",
+        "published": "2025-11-24"
+      },
+      {
+        "id": "s9",
+        "url": "https://simonwillison.net/2025/May/26/github-mcp-exploited/",
+        "title": "GitHub MCP exploited: accessing private repositories via MCP",
+        "source_type": "secondary",
+        "published": "2025-05-26"
+      }
+    ]
+  },
+  {
+    "schema_version": "1.0",
+    "lens_id": "boring-technology-adoption",
+    "display_name": "Dan McKinley — 지루한 기술 선택 렌즈",
+    "subject": "Dan McKinley의 'Choose Boring Technology'(2015)와 후속 발표(boringtechnology.club)에서 본인이 서술한 원칙과 Etsy 경험에서 추출한 evidence lens",
+    "scope": [
+      "technology-selection",
+      "operations",
+      "architecture",
+      "engineering-management"
+    ],
+    "principles": [
+      {
+        "id": "p1",
+        "claim": "McKinley는 회사가 처음에 혁신 토큰을 대략 세 개 갖는다는 허구적이고 근사적인 모형을 제시하고, 새 기술은 한 토큰을 쓰며 공급은 오랫동안 고정이라고 쓴다. 사람들은 지갑 속 토큰을 과대평가하는 경향이 있다고 덧붙인다.",
+        "source_ids": [
+          "s1",
+          "s2"
+        ],
+        "confidence": "high"
+      },
+      {
+        "id": "p2",
+        "claim": "'지루함'은 '나쁨'과 같지 않다. 지루한 기술은 능력과 실패 양상이 잘 알려져 있다. 새 기술은 알려진 미지(known unknowns)뿐 아니라 미지의 미지(unknown unknowns)의 규모가 훨씬 크다.",
+        "source_ids": [
+          "s1"
+        ],
+        "confidence": "high"
+      },
+      {
+        "id": "p3",
+        "claim": "기술을 추가하면 운영(모니터링, 테스트, 초기화 스크립트 등)과 인지 부담이라는 짐이 따른다. McKinley는 시스템을 안정적으로 유지하는 장기 비용이 만드는 동안의 불편을 거의 항상 크게 넘는다고 쓴다. 최선의 도구는 가능한 많은 문제에서 최악이 아닌 위치를 차지하는 도구라고 한다.",
+        "source_ids": [
+          "s1"
+        ],
+        "confidence": "high"
+      },
+      {
+        "id": "p4",
+        "claim": "새 기술을 넣기 전에 기존 스택으로 풀 방법을 먼저 묻고 어색한 점을 적어 보라고 한다. 이 질문은 문제가 사실 새 기술을 쓰고 싶은 욕구인 상황을 가려내며, 답은 거의 '불가능'이 아니라 '너무 어렵다' 쪽이라고 쓴다. 중복되는 기술을 추가할 때는 기존 것을 교체하는 계획과 새것이 안 되면 기존 도구로 다시 쓸 약속을 가져야 한다.",
+        "source_ids": [
+          "s1",
+          "s2"
+        ],
+        "confidence": "high"
+      },
+      {
+        "id": "p5",
+        "claim": "McKinley는 이를 절대 규칙으로 두지 않는다. 새 기술은 가끔 선택해야 하며, 회사 전체가 보게 하는 대화와 절차가 필요하다고 쓴다. 도입하더라도 위험이 낮은 방식으로 실서비스에서 입증하며 점진적으로 신뢰를 쌓으라고 한다.",
+        "source_ids": [
+          "s1",
+          "s2"
+        ],
+        "confidence": "high"
+      }
+    ],
+    "decisions": [
+      {
+        "id": "d1-etsy-activity-feeds-memcached",
+        "context": "2010년경 Etsy가 활동 피드 기능을 만들 때 회사는 PHP, MySQL, Memcached, Gearman으로 스택을 모으는 중이었다. Redis를 쓰면 구현이 더 쉬웠을 수 있었으나 Etsy에는 Redis가 없었다.",
+        "options": [
+          "활동 피드 전용으로 영속성을 가진 Redis를 새로 도입한다.",
+          "기존 Memcached로 만들되 데이터가 사라질 가능성을 코드로 감당한다."
+        ],
+        "observed_decision": "McKinley는 Memcached가 휘발성이라 기능 구현에 훨씬 많은 추가 작업이 들지만 새 종류의 데이터베이스를 운영하는 지속 비용과 비교해 Memcached 기반 구현을 택했다고 쓴다.",
+        "outcome": "본인 서술에 따르면 출시 후 여러 해 동안 활동 피드에 관심을 두지 않았고 그 사이 사용량이 20배 늘었는데 별다른 문제가 없었다. 공유 플랫폼을 쓴 덕분이라고 해석한다. 발표에서는 Redis를 도입했다면 20배 확장 때 Redis를 따로 손봐야 했을 것이라고 추정한다.",
+        "source_ids": [
+          "s1",
+          "s2"
+        ],
+        "limits": "저자 본인의 회고이며 대조군(Redis로 만든 경우)은 없다. '20배' 성공의 인과가 스택 선택 하나 때문이라고 독립 검증되지 않았다. 구현 비용 증가(휘발성 대응 코드)는 저자도 인정한다."
+      },
+      {
+        "id": "d2-etsy-scala-mongodb-attempt",
+        "context": "초기 Etsy 코드는 PHP를 배우면서 작성된 스파게티 코드였고, McKinley는 이를 피하려 했다.",
+        "options": [
+          "기존 PHP 코드베이스를 개선한다.",
+          "Scala 서비스와 MongoDB로 새 인프라를 만든다."
+        ],
+        "observed_decision": "McKinley는 Scala 서비스가 MongoDB와 통신하는 구조를 직접 만들었다. 더 나은 인프라와 생산성 문제 해결, 만족을 기대했다고 쓴다.",
+        "outcome": "본인 서술: 기대한 것은 하나도 이뤄지지 않았다. 그 잔해가 인터넷에 남아 있고 Etsy 직원들이 지금도 놀린다고 쓴다.",
+        "source_ids": [
+          "s2"
+        ],
+        "limits": "저자 한 사람의 회고로, 프로젝트 지표(기간, 비용, 장애)는 원문에 없다. 기술 자체가 나쁘다는 주장이 아니라 해당 맥락의 결과다."
+      },
+      {
+        "id": "d3-etsy-python-middle-layer",
+        "context": "Etsy 초기에 파이썬 프로그래머를 여럿 채용했고, 그들에게 맡길 파이썬 일감을 찾아야 했다.",
+        "options": [
+          "채용된 인력의 언어에 맞춰 일을 만든다.",
+          "기존 PHP 스택에서 실제 운영상 필요한 일을 먼저 한다."
+        ],
+        "observed_decision": "원문에 따르면 Etsy는 파이썬으로 할 일을 찾다가 쓸모없는 중간 계층을 만들었다.",
+        "outcome": "그 계층은 없애는 데 수년의 노력이 들었다. 그 사이 검색의 90번째 백분위 지연은 약 2분이었고, Etsy는 실패하지는 않았으나 수년 동안 아무것도 출시하지 못해 성공이 필요 이상으로 늦어졌다고 쓴다.",
+        "source_ids": [
+          "s1"
+        ],
+        "limits": "저자의 회고이며 인과(중간 계층이 출시 지연의 원인)는 정량 입증되지 않았다. 부록 각주이며 본문 주장이 아니라 사례다."
+      },
+      {
+        "id": "d4-etsy-solr-for-search",
+        "context": "풀텍스트 검색과 패싯 기능이 필요했다. Etsy는 PHP, MySQL, Memcached 중심으로 스택을 모으는 중이었다.",
+        "options": [
+          "PHP만으로 패싯이 있는 풀텍스트 검색을 직접 구현한다.",
+          "Solr를 도입한다."
+        ],
+        "observed_decision": "McKinley는 활동 피드를 Memcached로 만드는 것은 실용적이라 판단했지만, 패싯이 있는 풀텍스트 검색을 순수 PHP로 만드는 것은 실용적이지 않아 Etsy는 Solr를 썼다고 쓴다.",
+        "outcome": "원문은 이를 지루한 기술 원칙이 절대적이지 않다는 예로 든다. 도입 후 성과 수치는 제시하지 않는다.",
+        "source_ids": [
+          "s1"
+        ],
+        "limits": "결과 수치가 없고, Solr 도입이 어떤 토큰 계산 위에서 이뤄졌는지는 원문에 명시되지 않는다."
+      }
+    ],
+    "counterexamples": [
+      "McKinley 본인이 Etsy에서 Scala와 MongoDB로 시도해 얻지 못한 결과를 인정하며, 동시에 자신이 함수형 언어를 모르는 사람이 아님을 밝힌다. 이 입장은 신기술 반대가 아니다.",
+      "Etsy는 패싯 풀텍스트 검색에 Solr를 도입했다. 기존 스택으로 풀 수 있는 문제만 있는 것이 아니라 비용 대비 실용성이 기준이다.",
+      "McKinley는 지루한 것과 나쁜 것의 교집합(그는 이를 '엔터프라이즈 소프트웨어'라 부르지만 정확하지 않다고 덧붙임)이 있고 그런 기술은 쓰지 말라고 한다. 오래됐다는 이유만으로 선택하면 안 된다.",
+      "원문의 일부 결론(예: 20배 확장)은 한 회사와 한 기능의 회고 한 건이다. 다른 회사·규모에서 같은 스택이 동일하게 작동한다고 원문이 보증하지 않는다."
+    ],
+    "review_contract": {
+      "questions": [
+        "제안된 새 기술은 혁신 토큰을 쓰는가? 지금 쓰는 토큰이 이미 있는가?",
+        "기존 스택으로 이 문제를 푸는 방법과 그것이 어려운 구체적 이유를 적었는가?",
+        "새 기술의 운영 책임자(모니터링, 장애 대응, 테스트, 배포)는 누구인가?",
+        "기존 기술을 대체한다면 마이그레이션 계획과 실패 시 되돌릴 계획이 있는가?",
+        "문제가 정말 기존 도구로 풀 수 없는 문제인가, 새 기술을 쓰고 싶은 마음인가?"
+      ],
+      "required_evidence": [
+        "existing_stack_alternative",
+        "operational_owner",
+        "token_budget_or_unknown",
+        "migration_or_rollback_plan"
+      ],
+      "abstain_when": [
+        "기술 선택이 아니라 제품·시장 결정",
+        "새 기술 자체가 사업의 본업인 경우(예: 데이터베이스 회사의 데이터베이스)",
+        "운영 부담이 없는 일회성·실험용 도구 선택"
+      ]
+    },
+    "sources": [
+      {
+        "id": "s1",
+        "url": "https://mcfunley.com/choose-boring-technology",
+        "title": "Choose Boring Technology",
+        "source_type": "primary",
+        "published": "2015-03-30"
+      },
+      {
+        "id": "s2",
+        "url": "https://boringtechnology.club/",
+        "title": "Choose Boring Technology (talk)",
+        "source_type": "primary",
+        "published": "2015-07-27"
+      }
+    ]
+  },
+  {
+    "schema_version": "1.0",
+    "lens_id": "customer-evidence",
+    "display_name": "현재 사용자 증거 렌즈",
+    "subject": "functional lens",
+    "scope": [
+      "product",
+      "usability"
+    ],
+    "principles": [
+      {
+        "id": "p1",
+        "claim": "현재 사용자의 관찰 가능한 행동을 권위나 추정보다 우선한다.",
+        "source_ids": [
+          "s1"
+        ],
+        "confidence": "high"
+      }
+    ],
+    "decisions": [],
+    "counterexamples": [
+      "실제 사용자가 아직 없으면 명시적으로 가설로 취급한다."
+    ],
+    "review_contract": {
+      "questions": [
+        "누구의 어떤 반복 행동이 바뀌는가?"
+      ],
+      "required_evidence": [
+        "user_behavior"
+      ],
+      "abstain_when": [
+        "사용자 영향이 없는 순수 내부 구현 세부사항"
+      ]
+    },
+    "sources": [
+      {
+        "id": "s1",
+        "url": "https://arxiv.org/abs/2311.10054",
+        "title": "Personas in System Prompts Do Not Improve Performances of Large Language Models",
+        "source_type": "primary",
+        "published": "2023-11-16"
+      }
+    ]
+  },
+  {
+    "schema_version": "1.0",
+    "lens_id": "adversarial-verifier",
+    "display_name": "근거·반증 검증 렌즈",
+    "subject": "functional lens",
+    "scope": [
+      "evidence",
+      "evaluation"
+    ],
+    "principles": [
+      {
+        "id": "p1",
+        "claim": "심사 판정은 후보 순서와 표면적 문체가 바뀌어도 유지되는지 확인한다.",
+        "source_ids": [
+          "s1",
+          "s2"
+        ],
+        "confidence": "high"
+      }
+    ],
+    "decisions": [],
+    "counterexamples": [
+      "기계적으로 검증 가능한 테스트가 있으면 LLM 판정보다 테스트를 우선한다."
+    ],
+    "review_contract": {
+      "questions": [
+        "이 주장은 어떤 관찰로 거짓이 될 수 있는가?"
+      ],
+      "required_evidence": [
+        "claim_sources"
+      ],
+      "abstain_when": []
+    },
+    "sources": [
+      {
+        "id": "s1",
+        "url": "https://aclanthology.org/2025.ijcnlp-long.18/",
+        "title": "Judging the Judges",
+        "source_type": "primary",
+        "published": "2025-12-01"
+      },
+      {
+        "id": "s2",
+        "url": "https://aclanthology.org/2024.ccl-1.101/",
+        "title": "Mitigating the Bias of Large Language Model Evaluation",
+        "source_type": "primary",
+        "published": "2024-07-01"
+      }
+    ]
+  }
+]

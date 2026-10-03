@@ -1,0 +1,148 @@
+{
+ "reviewer_id": "r-adversary",
+ "lens_id": "adversarial-verifier",
+ "blind_to_other_reviews": true,
+ "verdict": "approve-with-conditions",
+ "position": "C1+K1+F1 조합은 사람별 신원을 유지하는 후보 중 가장 타당하지만, 설계가 새로 만드는 신원 주장 경로 3곳이 명세되지 않았다. 첫째, mypaiso-discord 서비스가 'Discord 사용자 X의 턴'이라고 채팅 루프에 전달하는 내부 경로가 임의 사람 명의 실행 권한이 된다. 둘째, K1 연결 콜백이 OAuth state로 ACP 세션에 결합되지 않으면 연결 탈취가 가능하다. 셋째, F1 단언이 도구 이름과 인자에 결합되지 않고, 헤더 전달 근거(ep-acp-4)는 args 교체만 보여 준다. 따라서 이 3곳을 시험으로 닫고, F1 전에 여는 읽기 도구의 교차 사용자 노출을 막는 조건에서만 승인한다.",
+ "findings": [
+  {
+   "target": "C1",
+   "severity": "blocker",
+   "claim": "C1에서 mypaiso-discord 서비스는 Discord 작성자 ID를 연결된 ACP 사람으로 바꿔 채팅 루프에 턴을 전달하고, 채팅 루프는 그 사람의 mcpToken으로 툴게이트를 통과한다(ep-acp-1). 따라서 서비스와 채팅 루프 사이의 내부 호출은 'person_id P 명의로 실행하라'는 신원 주장 경로가 된다. 설계는 이 내부 호출의 인증 방식, 전달 값(Discord ID인지 person_id인지), 채팅 루프의 재조회 여부를 정하지 않았다. 만약 서비스가 person_id를 직접 전달하고 채팅 루프가 연결 표를 다시 조회하지 않으면, 서비스 토큰을 가진 구성 요소나 compose 내부 네트워크의 다른 컨테이너가 임의 사람으로 행동할 수 있다. 이 경우 사람 권한이 bot으로 새는 confused-deputy 경로가 생기며, ep-preserve-1의 불변식과 충돌한다.",
+   "evidence_pack_ids": [
+    "ep-acp-1",
+    "ep-acp-2",
+    "ep-acp-3",
+    "ep-preserve-1"
+   ],
+   "principle_ids": [
+    "adversarial-verifier:p1"
+   ],
+   "decision_ids": [],
+   "reasoning_type": "counterexample",
+   "confidence": "high",
+   "falsified_if": "내부 호출이 Discord 사용자 ID와 Discord 메시지 ID만 전달하고, 채팅 루프가 매 턴 연결 표와 Keycloak 활성 상태를 다시 조회해 사람을 결정하며, 서비스 전용 자격 증명 없이 다른 compose 컨테이너에서 같은 호출을 보내면 거부되는 것을 시험으로 보이면 이 주장은 거짓이 된다."
+  },
+  {
+   "target": "K1",
+   "severity": "major",
+   "claim": "K1의 장점으로 적힌 '소유 확인을 Discord가 한다'는 Discord 쪽 소유만 증명하고, 콜백을 받은 ACP 세션이 인가를 시작한 세션과 같다는 점은 증명하지 않는다. 예를 들어 공격자가 자기 Discord 계정으로 인가를 진행한 뒤 콜백 URL을 ACP에 로그인된 피해자에게 열게 하면, state 값이 ACP 세션에 결합되지 않은 구현에서는 피해자의 ACP 사람이 공격자의 Discord ID에 연결된다. 그 뒤 공격자의 DM은 피해자 명의로 실행된다. 설계는 K2에만 사회공학 경로를 약점으로 적고 K1의 같은 경로는 적지 않았으므로, 두 후보의 비교가 비대칭이다. 또한 1:1 연결을 보장하는 고유 제약과 연결 시 재인증(TOTP) 요구도 명세되지 않았다.",
+   "evidence_pack_ids": [
+    "ep-discord-2",
+    "ep-acp-3",
+    "ep-problem-2"
+   ],
+   "principle_ids": [
+    "adversarial-verifier:p1"
+   ],
+   "decision_ids": [],
+   "reasoning_type": "counterexample",
+   "confidence": "high",
+   "falsified_if": "콜백이 ACP 세션 쿠키에 결합된 일회용 state(또는 PKCE 검증값)를 요구하고, 다른 브라우저 세션에서 시작한 인가 콜백을 피해자 세션에서 열면 연결이 거부되며, 이미 연결된 Discord ID를 두 번째 사람에 연결하면 고유 제약 위반으로 실패하는 시험이 있으면 이 주장은 거짓이 된다."
+  },
+  {
+   "target": "F1",
+   "severity": "major",
+   "claim": "F1 헤더 전달의 근거로 인용된 ep-acp-4는 툴게이트가 args만 교체하고 headers 등 다른 필드를 보존한다는 내용이다. 따라서 툴게이트가 새 헤더를 추가해 상위 서버까지 전달한다는 근거는 아직 없다. 또한 기존 passthrough_headers(X-Mypaiso-Run)는 클라이언트가 보낸 원문 헤더를 그대로 넘기는 장치이다. 만약 구현이 편의상 단언 헤더를 passthrough 목록에 추가하면, 클라이언트가 직접 단언 헤더를 보낼 수 있다. 서명이 위조는 막지만, 다른 경로에서 얻은 유효 단언을 60초 안에 재사용하는 것은 막지 못한다. 단언에 도구 이름, 인자 해시, 툴게이트 호출 기록 ID가 포함되지 않으므로, jti 저장소가 브리지 재시작으로 비워지거나 공격자가 먼저 사용하는 경우 다른 도구 호출에 단언을 붙일 수 있다.",
+   "evidence_pack_ids": [
+    "ep-acp-4",
+    "ep-open-1",
+    "ep-problem-2"
+   ],
+   "principle_ids": [
+    "adversarial-verifier:p1"
+   ],
+   "decision_ids": [],
+   "reasoning_type": "evidence-gap",
+   "confidence": "high",
+   "falsified_if": "툴게이트가 추가한 헤더가 ContextForge를 거쳐 브리지에 도착하고, 같은 이름의 헤더를 클라이언트가 직접 보내면 툴게이트가 제거하거나 덮어쓰며, 단언의 도구 이름 또는 인자 해시가 실제 호출과 다르면 브리지가 거부하는 것을 실측하면 이 주장은 거짓이 된다."
+  },
+  {
+   "target": "F1",
+   "severity": "major",
+   "claim": "F1은 주체를 사람 ID로 정했지만, 툴게이트의 호출자 판정은 사람 갈래와 자동화 갈래(service_principal)로 구분된다(ep-acp-2). 설계는 자동화 회차의 호출에서 단언 주체를 무엇으로 할지 정하지 않았다. 만약 자동화 회차의 소유자나 생성자를 주체로 기록하면, 자동화가 Software Factory에서 사람의 위임으로 계획을 시작할 수 있어 사람 권한이 bot으로 샌다. 또한 엔진이 처음 보는 주체를 자동으로 principal로 생성하는지, 사전 등록된 사람만 받는지도 명세되지 않았다. 따라서 엔진의 현재 OS peer UID 기반 신원(ep-sf-1)보다 약한 신원이 위임과 승인에 사용될 수 있다.",
+   "evidence_pack_ids": [
+    "ep-acp-2",
+    "ep-sf-1",
+    "ep-preserve-1"
+   ],
+   "principle_ids": [
+    "adversarial-verifier:p1"
+   ],
+   "decision_ids": [],
+   "reasoning_type": "risk",
+   "confidence": "medium",
+   "falsified_if": "단언에 주체 종류(person 또는 automation)를 별도 클레임으로 넣고, 엔진이 automation 주체로는 사람 위임을 사용할 수 없으며, 등록되지 않은 주체의 호출을 거부하는 시험이 있으면 이 주장은 거짓이 된다."
+  },
+  {
+   "target": "권고 단계 계획",
+   "severity": "major",
+   "claim": "설계는 F1 실측 전에도 읽기 도구(factory_status, factory_evidence)를 Discord 경로에 연다. 반면 그 기간에 엔진은 모든 게이트웨이 호출을 principal 하나로 처리한다(ep-sf-1). factory_status는 project_id만 받아 프로젝트의 최근 작업과 이벤트를 반환하므로, Discord 사용자 A는 사람 B가 시작한 작업의 상태와 검증 산출물을 읽을 수 있다. 따라서 쓰기 도구만 닫는 제약은 교차 사용자 정보 노출을 막지 못하고, 툴게이트의 도구 단위 허용만으로는 프로젝트 단위 범위를 집행하지 못한다.",
+   "evidence_pack_ids": [
+    "ep-sf-1",
+    "ep-problem-2",
+    "ep-preserve-1"
+   ],
+   "principle_ids": [
+    "adversarial-verifier:p1"
+   ],
+   "decision_ids": [],
+   "reasoning_type": "counterexample",
+   "confidence": "medium",
+   "falsified_if": "Software Factory의 모든 프로젝트와 작업이 운영자 1명 소유뿐이라 다른 사람의 작업이 존재하지 않거나, 툴게이트가 project_id 인자를 사람별 허용 목록으로 검사하는 것을 보이면 이 주장은 거짓이 된다."
+  },
+  {
+   "target": "Discord 확인 버튼",
+   "severity": "major",
+   "claim": "설계는 쓰기 확정을 '같은 Discord 사용자가 누른 경우'로 제한하지만, 그 사용자 ID를 신뢰할 수 있는지는 열린 질문(ep-open-2)으로 남아 있다. 또한 ACP 웹의 확인 카드는 Keycloak과 TOTP 세션에서 누르는 반면, Discord 버튼은 Discord 계정 인증만 요구하므로 승인 보증 수준이 낮아진다. 예를 들어 Discord 계정이 탈취되면 공격자가 요청과 확인을 모두 수행할 수 있고, ACP의 TOTP 요구를 우회한다. 게다가 ACP 승인 흐름에는 클라이언트 risky 값 신뢰, 소유자 본인 승인 배정 같은 결함이 기록되어 있는데(ep-acp-5), 설계는 Discord 경로가 이 결함을 상속하는지 검토하지 않았다. 설계 2절이 '실사용자 없음'의 근거로 ep-acp-5를 인용한 것도 인용 오류이며, 실제 근거는 ep-behavior-1이다.",
+   "evidence_pack_ids": [
+    "ep-open-2",
+    "ep-acp-3",
+    "ep-acp-5",
+    "ep-behavior-1",
+    "ep-preserve-1"
+   ],
+   "principle_ids": [
+    "adversarial-verifier:p1"
+   ],
+   "decision_ids": [],
+   "reasoning_type": "evidence-gap",
+   "confidence": "high",
+   "falsified_if": "Discord 버튼 확정 전에 ACP 웹 TOTP 재확인을 요구하거나, 버튼이 요청 회차 ID와 일회용 nonce에 결합되어 다른 사용자나 복제 메시지에서 누르면 거부되고, ep-acp-5의 결함 3건이 Discord 경로에서 재현되지 않음을 시험으로 보이면 이 주장은 거짓이 된다."
+  },
+  {
+   "target": "C1",
+   "severity": "minor",
+   "claim": "Discord 게이트웨이는 재연결과 RESUME 시 이벤트를 다시 전달할 수 있으므로, 서비스가 메시지 ID로 중복을 제거하지 않으면 같은 DM이 두 번의 채팅 턴과 두 번의 도구 호출로 실행된다. 또한 privileged intent 없이도 봇 멘션 메시지와 답장 내용이 들어오므로(ep-discord-1), 'DM만 받는다'는 제약은 intent 설정이 아니라 채널 종류 검사로 집행해야 한다. 설계는 두 가지를 명세하지 않았다.",
+   "evidence_pack_ids": [
+    "ep-discord-1",
+    "ep-sf-1"
+   ],
+   "principle_ids": [
+    "adversarial-verifier:p1"
+   ],
+   "decision_ids": [],
+   "reasoning_type": "risk",
+   "confidence": "medium",
+   "falsified_if": "같은 메시지 ID의 이벤트를 2번 주입해도 채팅 턴이 1번만 생성되고, 서버 채널에서 봇을 멘션한 메시지가 모델 호출 없이 버려지는 시험이 있으면 이 주장은 거짓이 된다."
+  },
+  {
+   "target": "K1",
+   "severity": "minor",
+   "claim": "설계는 연결 해제와 감사 기록을 언급하지만, ACP 사람이 Keycloak에서 비활성화되거나 퇴사한 경우 Discord 연결이 자동으로 무효가 되는지는 정하지 않았다. 만약 채팅 루프가 연결 표만 보고 mcpToken을 발급하면, 웹 로그인이 막힌 사람도 Discord DM으로 계속 도구를 호출할 수 있다.",
+   "evidence_pack_ids": [
+    "ep-acp-2",
+    "ep-acp-3"
+   ],
+   "principle_ids": [
+    "adversarial-verifier:p1"
+   ],
+   "decision_ids": [],
+   "reasoning_type": "risk",
+   "confidence": "medium",
+   "falsified_if": "Keycloak에서 사람을 비활성화한 직후 연결된 Discord 사용자의 DM이 모델과 도구 호출 없이 거부되는 시험이 있으면 이 주장은 거짓이 된다."
+  }
+ ],
+ "strongest_counterargument": "실사용자가 없고 채팅 파일럿이 운영자 1명이므로(ep-behavior-1), 1단계에서는 연결된 사람이 운영자 1명뿐이라 교차 사용자 노출, 연결 탈취, 주체 오귀속의 피해 대상이 존재하지 않는다. 또한 모든 기능이 기본 꺼짐 스위치 뒤에 있고 쓰기 도구는 F1 실측 전에 열지 않으므로, 위 위험은 두 번째 사용자를 연결하기 전에 시험으로 닫아도 늦지 않다.",
+ "cheap_test": "로컬 compose에서 ACP 사람 2명(A, B)을 만들고, B의 브라우저 세션에서 공격자 Discord 계정으로 시작한 OAuth 콜백 URL을 A의 세션에서 연다. 다음으로 A가 시작한 Software Factory 작업의 project_id로 B의 Discord DM에서 factory_status를 호출한다. 마지막으로 툴게이트가 추가한 단언 헤더가 브리지에 도착하는지, 클라이언트가 같은 이름의 헤더를 직접 보내면 제거되는지를 브리지 요청 로그로 확인한다. 3가지 중 하나라도 성공하면 해당 조건을 충족하기 전까지 두 번째 사용자 연결을 열지 않아야 한다."
+}

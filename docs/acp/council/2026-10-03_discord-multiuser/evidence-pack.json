@@ -1,0 +1,87 @@
+[
+  {
+    "id": "ep-problem-1",
+    "section": "problem",
+    "content": "여러 사용자가 Discord에서 Software Factory(코드 작업 계획, 구현, 검증, Draft PR을 자동 처리하는 MCP 서비스)에 작업을 요청하려 한다. 각 요청은 요청한 사람의 ACP 신원으로 툴게이트를 통과해야 하고, Software Factory 엔진도 같은 사람을 principal로 구분해야 위임과 승인을 사람별로 적용할 수 있다. 결정 대상: Q-C Discord 연결 구성 요소, Q-K Discord 계정과 ACP 계정 연결, Q-F 호출자 신원을 엔진에 전달하는 방식."
+  },
+  {
+    "id": "ep-problem-2",
+    "section": "problem",
+    "content": "후보 Q-C: C1 ACP compose에 Discord 게이트웨이 websocket 연결 서비스 추가(DM 전용, ACP 채팅 루프로 전달) / C2 Discord Interactions HTTPS 엔드포인트 공개(ed25519 검증, 슬래시 명령) / C3 사람마다 Hermes 컨테이너와 Discord 봇 / C4 공유 Hermes Discord 봇(기준선). Q-K: K1 ACP 웹 로그인 상태에서 Discord OAuth2 identify 인가로 연결 / K2 봇 DM 일회용 코드를 ACP 웹에 입력 / K3 이메일 일치. Q-F: F1 툴게이트가 허용 호출에 단기 서명 호출자 단언 헤더(JWT, aud=mcp-factory, sub=사람, 회차, exp 60초, jti)를 추가하고 브리지가 검증해 엔진에 전달 / F2 브리지 principal 하나 유지 / F3 사람별 origin 토큰과 principal. 작성자 권고 C1+K1+F1, DM 전용, 쓰기 도구는 기존 tool_approval과 확인 카드 우회 금지, F1 실측 전 쓰기 도구 비공개, 스위치 기본 꺼짐."
+  },
+  {
+    "id": "ep-behavior-1",
+    "section": "repeated_behavior",
+    "content": "실사용자는 아직 없다. 채팅 파일럿은 운영자 1명이고 실행 요청 스위치는 꺼져 있다(ACP docs/00_현재상태.md 4절). 사용자는 2026-10-03에 '여러 사용자가 같이 사용할 것'이라고 결정했고 첫 메신저로 Discord를 선택했다. 예상 사용자 수와 Discord 서버 운영 방식은 아직 확인되지 않았다."
+  },
+  {
+    "id": "ep-acp-1",
+    "section": "current_state",
+    "content": "ACP ADR-0013 D-1: 채팅은 서버 안 자체 얇은 에이전트 루프이고 Hermes를 거치지 않는다. 사람 명의 회차를 열고 호출마다 그 사람의 mcpToken과 runToken을 헤더로 실어 툴게이트를 통과한다. D-3: 채팅 도구 목록은 서버 코드 허용 목록으로 고정, 쓰기는 tool_approval을 우회하지 않는다(예외 1건: 서명 제안과 사람이 누르는 확인 카드로 회차를 여는 propose_automation_run)."
+  },
+  {
+    "id": "ep-acp-2",
+    "section": "current_state",
+    "content": "툴게이트 판정: mcpToken 클레임 mypaiso_run_id로 agent_run을 다시 조회하고 끝난 회차는 무효. 클레임이 없으면 토큰 이메일로 사람 직접 호출. 조직 에이전트 계정 이메일은 사람 직접 호출에서 거부. 어떤 오류도 막힘(fail-closed). 호출 기록 tool_call_event에 사람(person_id)을 남긴다(plugin.py _identify_sync, 보안_권한.md 4절 G-1~G-12)."
+  },
+  {
+    "id": "ep-acp-3",
+    "section": "current_state",
+    "content": "ACP 신원은 Keycloak SSO와 전원 TOTP. 외부 노출은 Caddy 허용 경로(/v1/*, /servers/*/mcp, /wiki, /healthz, 화면 정적)만, compose 포트는 127.0.0.1만 바인딩. 운영은 맥미니 1대(orchard) Colima VM 위 compose. 개인 계정 데이터는 등록자 본인만 열람(제약 C1)."
+  },
+  {
+    "id": "ep-acp-4",
+    "section": "current_state",
+    "content": "툴게이트 tool_pre_invoke는 ToolPreInvokeResult(modified_payload=payload.model_copy(update=...))로 호출 데이터를 바꿔 넘길 수 있고, 코드 주석은 headers 등 다른 필드를 보존한다고 적는다(plugin.py:1382-1390). 게이트웨이 등록 시 passthrough_headers에 X-Mypaiso-Run을 얹는다(ADR-0010 D-13)."
+  },
+  {
+    "id": "ep-acp-5",
+    "section": "current_state",
+    "content": "ACP 승인 흐름에 알려진 결함이 기록되어 있다: 워크플로 승인과 스킬 공유에서 risky 플래그를 클라이언트 값 그대로 신뢰(request_route.py:35), 자동화의 lead 등급 도구 승인이 소유자 본인에게 배정(approvals_store.py:98), 기한 초과 요청에서 조직 관리자 누구나 보안 단계 결정 가능(00_현재상태.md 3절)."
+  },
+  {
+    "id": "ep-hermes-1",
+    "section": "current_state",
+    "content": "Hermes(로컬 0.21.5 소스): MCP 도구 호출은 server.session.call_tool(tool_name, arguments=args)로 도구 이름과 인자만 전달(tools/mcp_tool_handlers.py:394). 채널별 설정 ChannelOverride는 model, provider, system_prompt만 바꾼다(gateway/config.py). Discord, Telegram, Slack 등 20개 이상 메신저 어댑터가 있다(plugins/platforms/)."
+  },
+  {
+    "id": "ep-hermes-2",
+    "section": "current_state",
+    "content": "ACP ADR-0013 4.1: Hermes MCP 헤더는 연결 시점 고정(L1), 호출에 사용자 식별 없음(L2), 세션 id 소유 검증 없음(L3), 툴셋과 MCP 서버는 프로필 고정(L6), 프로필은 OS 경계 아님(L9). council이 사용자별 프로필(O1)과 라이브러리 요청별 생성(O4)을 veto했다. 사용자별 컨테이너(O2)는 근거 부족으로 재검토 대상."
+  },
+  {
+    "id": "ep-discord-1",
+    "section": "current_state",
+    "content": "Discord 공식 문서: Message Content privileged intent 없이도 봇에게 보낸 DM, 봇을 멘션한 메시지, 봇 메시지에 대한 답장의 내용은 받을 수 있다(docs.discord.com 'You Might Not Need a Privileged Intent', Gateway 문서). 게이트웨이 연결은 봇이 Discord로 나가는 websocket이다."
+  },
+  {
+    "id": "ep-discord-2",
+    "section": "current_state",
+    "content": "Discord 공식 문서: OAuth2 identify 범위로 /users/@me의 사용자 id, username을 받는다. 이메일은 email 범위를 따로 요청해야 한다. Interactions 엔드포인트는 공개 HTTPS URL이 필요하고 요청마다 X-Signature-Ed25519와 X-Signature-Timestamp를 검증해야 하며 실패 시 401을 반환해야 한다(docs.discord.com OAuth2, Interactions Overview)."
+  },
+  {
+    "id": "ep-sf-1",
+    "section": "current_state",
+    "content": "Software Factory: 엔진은 OS가 확인한 peer UID를 principal로 연결한다. ACP 게이트웨이용 HTTP 브리지(factory-bridge)는 origin 토큰(Authorization Bearer)으로 게이트웨이를 인증하고 별도 OS 사용자로 실행되며, 현재는 모든 게이트웨이 호출이 principal 하나(acp-gateway)로 처리된다. 계획 시작은 사람별 위임(delegation) 또는 GitHub 승인이 필요하다. 도구는 작업을 큐에 넣고 바로 응답한다(게이트웨이 60초 제한 대비)."
+  },
+  {
+    "id": "ep-constraint-1",
+    "section": "constraints",
+    "content": "ACP 규칙: 신원 경로의 보안 핵심 변경과 되돌리기 어려운 결정은 council 후 착수. 화면 문구 변경은 별도 보고. 배포와 push는 사람만. migration 029는 council 결정 H로 보류 중이며 보류 기간에는 Hermes MCP 목록을 비우고 관문 칸 갈래와 임대 API를 만들지 않는다."
+  },
+  {
+    "id": "ep-preserve-1",
+    "section": "must_preserve",
+    "content": "모든 도구 호출은 툴게이트 단일 집행점(fail-closed)을 통과한다. 사람 권한이 bot이나 다른 사람에게 새면 안 된다. 개인 계정 데이터는 등록자만 본다. 채팅은 승인을 대신 결정하지 않는다. Software Factory는 ACP 저장소에 Draft PR까지만 만든다."
+  },
+  {
+    "id": "ep-open-1",
+    "section": "open_questions",
+    "content": "ContextForge가 툴게이트 modified_payload의 헤더 변경을 상위 MCP 서버 요청까지 전달하는지 실측하지 않았다. 전달하지 않으면 F1은 다른 전달 경로(예: 예약 인자 필드나 별도 릴레이)가 필요하다."
+  },
+  {
+    "id": "ep-open-2",
+    "section": "open_questions",
+    "content": "Discord 확인 버튼(message component) 상호작용이 게이트웨이 websocket으로 들어올 때 누른 사용자 id를 근거로 확정해도 되는지, 버튼 메시지가 다른 사람에게 전달되거나 복제될 때의 위험을 확인하지 않았다."
+  }
+]

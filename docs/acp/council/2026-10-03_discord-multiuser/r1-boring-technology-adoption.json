@@ -1,0 +1,66 @@
+{
+  "reviewer_id": "r-boring",
+  "lens_id": "boring-technology-adoption",
+  "blind_to_other_reviews": true,
+  "verdict": "approve-with-conditions",
+  "position": "C1과 K1은 승인하고, F1은 1단계에서 구현하지 않는 조건으로 승인한다. Discord 게이트웨이 연결은 기존 스택으로 대체할 수 없는 기능이므로 혁신 토큰 1개를 사용할 근거가 있다. 반면 F1의 서명 단언은 ContextForge 헤더 전달이 실측되지 않았고, 설계 자체가 Software Factory 쓰기 도구를 Discord 경로에 열지 않으므로 지금 두 번째 토큰을 사용할 수요가 없다. 따라서 1단계는 C1, K1, F2와 읽기 도구만으로 구성하고, F1은 사람별 쓰기 요청이 실제로 관찰된 뒤에 착수해야 한다.",
+  "findings": [
+    {
+      "target": "F1",
+      "severity": "major",
+      "claim": "F1은 ACP 서명키 관리, JWT 발급과 검증, 재사용 방지 ID 저장소, 브리지의 검증 코드, 엔진의 principal 연결이라는 5개 요소를 ACP와 Software Factory 두 시스템에 동시에 추가한다. 또한 ContextForge가 바뀐 헤더를 상위 MCP 서버까지 전달하는지 확인되지 않았으므로, 전달하지 않으면 예약 인자나 별도 릴레이 같은 추가 구성 요소가 필요하다. 반면 설계 4절은 F1 실측 전에는 Software Factory 쓰기 도구를 Discord 경로에 열지 않는다고 정했고, 실사용자는 0명이다. 따라서 1단계에서 F1을 구현하는 것은 관찰된 수요 없이 혁신 토큰을 사용하는 선택이다.",
+      "evidence_pack_ids": ["ep-open-1", "ep-problem-2", "ep-behavior-1", "ep-sf-1"],
+      "principle_ids": ["boring-technology-adoption:p1", "boring-technology-adoption:p2", "boring-technology-adoption:p4"],
+      "decision_ids": ["boring-technology-adoption:d2-etsy-scala-mongodb-attempt"],
+      "reasoning_type": "evidence-gap",
+      "confidence": "high",
+      "falsified_if": "1단계 시작 시점에 2명 이상의 사용자가 Discord에서 Software Factory 쓰기 도구를 필요로 한다는 요청 기록이 있거나, 읽기 도구(factory_status, factory_evidence)가 F2 상태에서 다른 사람의 작업 내용을 노출해 개인 데이터 제약을 위반한다는 것이 확인되면 이 판단은 틀린다."
+    },
+    {
+      "target": "F1",
+      "severity": "minor",
+      "claim": "F1을 나중에 구현하더라도 새 비대칭 서명키와 JWT 라이브러리를 추가하기 전에 기존 ACP 구성 요소로 구현하는 방법을 먼저 적어야 한다. 예를 들어 ACP는 propose_automation_run의 서명 제안에 이미 서버 비밀에서 파생한 서명키를 사용하고, 게이트웨이 등록에는 X-Mypaiso-Run 헤더 전달 설정이 이미 있다. 따라서 기존 서명 방식과 기존 전달 헤더를 재사용하는 방안과 그 방안이 어려운 구체적 이유를 설계에 기록해야 한다.",
+      "evidence_pack_ids": ["ep-acp-1", "ep-acp-4"],
+      "principle_ids": ["boring-technology-adoption:p3", "boring-technology-adoption:p4"],
+      "decision_ids": ["boring-technology-adoption:d1-etsy-activity-feeds-memcached"],
+      "reasoning_type": "principle-application",
+      "confidence": "medium",
+      "falsified_if": "기존 서명 방식을 재사용하려면 ACP 서버 비밀을 Software Factory 브리지의 OS 사용자에게 공유해야 하고, 그 공유가 비대칭 서명키 도입보다 운영 부담이나 노출 범위가 크다는 것이 설계 비교로 확인되면 이 판단은 틀린다."
+    },
+    {
+      "target": "C1",
+      "severity": "minor",
+      "claim": "C1은 상시 실행 서비스 1개, Discord 게이트웨이 라이브러리(하트비트, 재연결, 세션 재개, 속도 제한 처리), 봇 토큰 비밀을 운영자 1명과 맥미니 1대의 Colima compose 환경에 추가한다. 그러나 Discord 메시지를 받는 기능은 기존 스택으로 구현할 수 없으므로, Etsy가 패싯 검색에 Solr를 도입한 경우처럼 토큰 사용이 정당하다. 또한 C1은 C2의 공개 수신 경로와 ed25519 검증, C3의 사람별 봇과 컨테이너보다 추가 구성 요소가 적다. 다만 이 서비스의 모니터링, 재시작 정책, 장애 시 사용자 안내를 누가 담당하는지 설계에 적혀 있지 않으므로, 운영 책임자와 상태 확인 방법을 명시해야 한다.",
+      "evidence_pack_ids": ["ep-discord-1", "ep-discord-2", "ep-acp-3", "ep-hermes-2"],
+      "principle_ids": ["boring-technology-adoption:p3", "boring-technology-adoption:p5"],
+      "decision_ids": ["boring-technology-adoption:d4-etsy-solr-for-search"],
+      "reasoning_type": "principle-application",
+      "confidence": "medium",
+      "falsified_if": "2주 파일럿 동안 게이트웨이 연결 끊김이 운영자에게 알려지지 않은 채 1시간 이상 지속된 사례가 있거나, 서비스 유지에 주당 1시간 이상의 운영 작업이 필요하다는 기록이 나오면 C1의 운영 비용은 이 판단보다 크다."
+    },
+    {
+      "target": "K1",
+      "severity": "minor",
+      "claim": "K1은 Discord OAuth 앱과 리디렉션 경로를 요구하지만, C1의 봇과 같은 Discord 애플리케이션의 OAuth2 설정을 사용할 수 있으므로 새 외부 서비스는 추가되지 않는다. 추가되는 요소는 Caddy 허용 경로 1개와 표준 인가 코드 흐름이며, 이 흐름은 실패 양상이 잘 알려진 기술이다. 반면 K2는 OAuth 앱을 없애는 대신 일회용 코드 발급, 만료, 입력 검증을 자체 프로토콜로 구현해야 하므로 지루한 선택이 아니다. 따라서 이 렌즈에서는 K1이 K2보다 적합하다.",
+      "evidence_pack_ids": ["ep-discord-2", "ep-acp-3", "ep-problem-2"],
+      "principle_ids": ["boring-technology-adoption:p2"],
+      "decision_ids": [],
+      "reasoning_type": "principle-application",
+      "confidence": "medium",
+      "falsified_if": "봇과 OAuth2 인가를 같은 Discord 애플리케이션으로 구성할 수 없거나, 리디렉션 경로를 위해 새 공개 호스트 또는 Funnel 경로를 추가해야 한다는 것이 확인되면 K1의 추가 비용은 이 판단보다 크다."
+    },
+    {
+      "target": "overall",
+      "severity": "major",
+      "claim": "권고안은 Discord 게이트웨이 서비스, Discord 버튼 기반 확인, 호출자 단언이라는 3개의 새 구성 요소를 한 번에 도입한다. 또한 Discord 버튼 상호작용의 사용자 ID를 신뢰할 수 있는지 확인되지 않았고, 기존 ACP 승인 흐름에는 이미 3건의 알려진 결함이 기록되어 있다. 따라서 사용자 수가 확인되지 않은 상태에서 새 승인 화면과 새 신원 전달 경로를 동시에 추가하면 미지의 미지가 두 시스템에 걸쳐 커진다. 1단계 범위를 C1, K1, 읽기 도구로 제한하고, 버튼 확인과 F1은 별도 단계로 분리해야 한다.",
+      "evidence_pack_ids": ["ep-open-2", "ep-acp-5", "ep-behavior-1", "ep-preserve-1"],
+      "principle_ids": ["boring-technology-adoption:p1", "boring-technology-adoption:p5"],
+      "decision_ids": ["boring-technology-adoption:d2-etsy-scala-mongodb-attempt"],
+      "reasoning_type": "risk",
+      "confidence": "medium",
+      "falsified_if": "버튼 확인과 F1을 1단계에서 제외하면 Discord 경로가 사용자에게 쓸모가 없어 파일럿 참여자가 2주 안에 사용을 중단한다는 기록이 나오면 이 단계 분리는 잘못된 판단이다."
+    }
+  ],
+  "strongest_counterargument": "신원 전달 경로를 미리 설계하지 않으면 사용자가 늘어난 뒤에 보안 핵심 경로를 급하게 변경해야 하며, 이 변경은 지금 설계하는 것보다 위험하다. 또한 F2 상태에서는 Software Factory 엔진이 요청자를 구분하지 못하므로, 읽기 도구조차 다른 사람의 작업 상태를 보여 줄 수 있어 개인 데이터 제약과 충돌할 수 있다. 마지막으로 짧은 수명의 JWT는 이미 널리 사용되는 표준 기술이므로 혁신 토큰을 사용한다고 보기 어렵다는 반론이 가능하다.",
+  "cheap_test": "C1, K1, F2와 읽기 도구만으로 구성한 Discord 경로를 운영자와 추가 사용자 1명에게 2주 동안 제공한다. 이 기간에 게이트웨이 연결 끊김과 재시작 횟수, 운영자가 서비스 유지에 사용한 시간, 쓰기 도구가 필요해서 Discord에서 처리하지 못한 요청 수를 기록한다. 쓰기 도구 요청이 2명 이상에게서 반복 관찰되면 그때 F1 착수를 결정하고, 관찰되지 않으면 F1을 보류한다."
+}

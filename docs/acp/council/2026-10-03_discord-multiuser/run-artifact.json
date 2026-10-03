@@ -1,0 +1,75 @@
+{
+  "schema_version": "1.0",
+  "run_id": "2026-10-03_discord-multiuser",
+  "orchestrator": "claude-code-main-session",
+  "started_at": "2026-10-03",
+  "completed_at": "2026-10-03",
+  "run_status": "complete",
+  "rounds_run": 1,
+  "reviewers": [
+    {
+      "lens_id": "adversarial-verifier",
+      "blind_to_other_reviews": true,
+      "file": "r1-adversarial-verifier.json"
+    },
+    {
+      "lens_id": "boring-technology-adoption",
+      "blind_to_other_reviews": true,
+      "file": "r1-boring-technology-adoption.json"
+    },
+    {
+      "lens_id": "customer-evidence",
+      "blind_to_other_reviews": true,
+      "file": "r1-customer-evidence.json"
+    },
+    {
+      "lens_id": "llm-agent-excessive-agency",
+      "blind_to_other_reviews": true,
+      "file": "r1-llm-agent-excessive-agency.json"
+    },
+    {
+      "lens_id": "saas-tenant-isolation",
+      "blind_to_other_reviews": true,
+      "file": "r1-saas-tenant-isolation.json"
+    }
+  ],
+  "artifacts": [
+    {
+      "file": "cards.json",
+      "sha256": "eda480c9a11cdc2421746847a7b2b09f9eb656f019f044aef8feba72767433d5"
+    },
+    {
+      "file": "decision-packet.json",
+      "sha256": "adc6dc053a2f47d1092cd7a9082f52117d092a521d040625e04ea0b14314cf27"
+    },
+    {
+      "file": "design.md",
+      "sha256": "678edd24db120d9daca39f3b9c376fe3a197fd6740f490e70f8e74ed326b827a"
+    },
+    {
+      "file": "evidence-pack.json",
+      "sha256": "5845dc22aff4d1612deca135e1f2d60f90d93039d052e9ccd67057d6581791e5"
+    },
+    {
+      "file": "r1-adversarial-verifier.json",
+      "sha256": "7e2f9aeedf08576952c2189fffd451440e2b4606a6fa7c9df60c4a5d48ef5b76"
+    },
+    {
+      "file": "r1-boring-technology-adoption.json",
+      "sha256": "13d920265f6d6189df956911400dea0389ca117218ed65ff7560f8f6eb99a878"
+    },
+    {
+      "file": "r1-customer-evidence.json",
+      "sha256": "a8d2681d4c92fdc6722ba5d4da4fdb42d21b775c095dc019b8ce42a141a6a8ba"
+    },
+    {
+      "file": "r1-llm-agent-excessive-agency.json",
+      "sha256": "3ca2a23f05eaaf6d5cb666c169318905216d1ed18e2677da8c6106a22ebc9758"
+    },
+    {
+      "file": "r1-saas-tenant-isolation.json",
+      "sha256": "34d1ab46457eba80f9b703984d47e951e0e85220cb65583172f36c215490ca4d"
+    }
+  ],
+  "notes": "council 스킬이 설치되어 있지 않아 ACP council 산출물 형식을 수동으로 재현했다. 리뷰어 5명은 서로의 결과를 보지 않고 독립 서브에이전트로 실행했다."
+}
