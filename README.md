@@ -129,7 +129,7 @@ For production use behind the ACP gateway, run the HTTP bridge instead of regist
 factory-bridge --config /absolute/path/client.yaml --token-file /absolute/path/origin.token --host 127.0.0.1 --port 8765
 ```
 
-The token file must hold at least 32 characters and, on Unix, be readable by its owner only. Add `--allowed-host` for the Host header the gateway uses. See the [ACP integration decision](docs/decisions/acp-integration.md).
+The token file must hold at least 32 characters and, on Unix, be readable by its owner only. Add `--allowed-host` for the Host header the gateway uses. See the [ACP integration decision](docs/decisions/acp-integration.md) and the [ACP integration runbook](docs/runbooks/acp-integration.md) for identities, token rotation and the launchd install.
 
 ### 6. Use it
 
@@ -198,7 +198,7 @@ See [approval and publication operations](docs/runbooks/approval-and-publication
 
 ## Verification
 
-The latest suite ran 122 checks: 120 passed and two Unix-only tests (shutdown, token file permissions) were skipped on Windows. It kills the actual native observer/engine process, reconnects the original coding/verifier Run, and executes a distinct final verification stage. It also covers later-task regressions, checkout mutation, lost remote responses, backup scheduling/retention and paused restore. Remote state and model output in these fixtures are explicit test doubles; live coding/PR acceptance remains unverified.
+The latest suite ran 136 checks: 134 passed and two Unix-only tests (shutdown, token file permissions) were skipped on Windows. It kills the actual native observer/engine process, reconnects the original coding/verifier Run, and executes a distinct final verification stage. It also covers later-task regressions, checkout mutation, lost remote responses, backup scheduling/retention and paused restore. Remote state and model output in these fixtures are explicit test doubles; live coding/PR acceptance remains unverified.
 
 Coding and verification use per-stage controller supervisors with persistent results. [Supervisor and restart operations](docs/runbooks/supervision-and-restart.md) describe receipt validation, lease fencing, and unconfirmed-resource blockers.
 

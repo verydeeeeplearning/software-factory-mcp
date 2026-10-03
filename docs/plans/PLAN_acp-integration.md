@@ -1,6 +1,6 @@
 # 구현 계획: ACP 게이트웨이 연동
 
-**상태**: 진행 중(단계 1~3 완료)
+**상태**: Software Factory 쪽 구현 완료(단계 1~5), orchard 실측은 ACP T-013 반영 후 진행
 **작성일**: 2026-10-03
 **최종 갱신**: 2026-10-03
 **결정 기록**: [ADR: ACP 게이트웨이 위에서 Software Factory 실행](../decisions/acp-integration.md)
@@ -196,47 +196,57 @@ uvx ruff check src tests --select F,E9
 ### 단계 4: 설치, 진단, 운영 문서
 
 **목표**: 브리지를 별도 비root 사용자로 launchd에 등록하고, 설치 기록과 진단에 포함한다.
-**상태**: 대기
-**예상 시간**: 2~3시간
+**상태**: 완료(2026-10-03)
+**실제 시간**: 약 1시간
 
 #### RED
 
-- [ ] 시험 4.1: `opsctl install`에 브리지 옵션을 주면 브리지 plist가 지정한 사용자, 설정, 토큰 파일 경로로 생성된다.
-  - 파일: `tests/test_install.py`에 추가
-- [ ] 시험 4.2: 같은 명령을 다시 실행하면 `ALREADY_PREPARED`를 반환하고 아무것도 바꾸지 않는다.
-- [ ] 시험 4.3: 제거 시 설치 후 바뀐 브리지 plist는 `PRESERVED_CHANGED`로 남긴다.
-- [ ] 시험 4.4: `opsctl installation`이 브리지 설치 상태를 보고한다.
+- [x] 시험 4.1: Hermes 프로필 없이 브리지를 설치하면 Hermes 항목은 만들지 않고 연결 파일만 작성한다. 브리지 plist는 지정한 사용자, 연결 파일, 토큰 파일, 주소, 포트, 허용 Host로 생성된다.
+  - 파일: `tests/test_install.py`의 `BridgeInstallTests`, `InstallCommandTests`
+- [x] 시험 4.2: 같은 명령을 다시 실행하면 `ALREADY_PREPARED`를 반환하고, 설치 기록(`opsctl installation`)에 브리지 파일이 남는다.
+- [x] 시험 4.3: 제거하면 브리지 plist를 지우고, 설치 후 바뀐 파일은 `PRESERVED_CHANGED`로 남긴다.
+- [x] 시험 4.4: `--profile` 없이 제거하면 설치 기록의 Hermes 프로필을 사용해서 항목을 제거한다.
+- [x] 시험 4.5: 엔진과 같은 사용자, root 사용자, 와일드카드 주소, 상대 경로, 범위 밖 포트, `..` 경로는 거절하고 아무 파일도 만들지 않는다.
+- [x] 시험 4.6: `opsctl install`의 브리지 옵션이 `install`에 그대로 전달되고, `--profile`은 생략할 수 있다.
+- [x] 구현 전 실행 결과: 5개 시험 실패
 
 #### GREEN
 
-- [ ] 작업 4.5: `install.py`에 브리지 plist 생성과 설치 기록 항목을 추가한다.
-- [ ] 작업 4.6: `docs/runbooks/acp-integration.md`에 설치, 토큰 생성과 회전, ACP 등록 순서, 되돌리는 방법을 작성한다.
+- [x] 작업 4.7: `install.py`에 `bridge_plist`, 공통 검증 `_check_launchd_identity`, 공통 쓰기 `_write_service_file`, 공통 제거 `_remove_owned`를 추가했다. 설치는 두 서비스 정의를 모두 먼저 만든 뒤 파일을 쓰므로, 하나라도 잘못되면 아무것도 바꾸지 않는다.
+- [x] 작업 4.8: `install`과 `uninstall`의 `--profile`을 선택 항목으로 바꾸고, `cli.py`에 `--bridge-*` 옵션을 추가했다.
+- [x] 작업 4.9: `docs/runbooks/acp-integration.md`에 신원 연결, 토큰 생성과 회전, 설치, ACP 등록, 저장소 추가, 제거 절차를 작성했다. 문서의 principal 예시는 실제 모델 검증으로 확인했다.
 
 #### 품질 기준
 
-- [ ] 전체 시험 통과, ruff 통과
-- [ ] 설치 명령이 기존 Hermes 등록과 엔진 서비스 파일을 바꾸지 않는다.
+- [x] 전체 시험 통과: 127개 실행, 125개 통과, Unix 전용 2개 건너뜀
+- [x] ruff 통과(`F`, `E9`)
+- [x] 설치 명령은 브리지 정의가 잘못되면 Hermes 프로필과 엔진 서비스 파일을 바꾸지 않는다.
+- [ ] 수동 확인: launchd 경로는 POSIX 절대 경로만 허용하므로 Windows에서는 실제 설치 명령을 실행할 수 없다. orchard에서 단계 5와 함께 확인한다.
 
 ### 단계 5: 연동 수용 시험
 
 **목표**: 로컬에서 브리지 경로 전체를 실측하고, orchard 실측 절차를 준비한다.
-**상태**: 대기
-**예상 시간**: 2~3시간(orchard 실측 제외)
+**상태**: 로컬 범위 완료(2026-10-03), orchard 실측은 ACP T-013 반영 후 진행
+**실제 시간**: 약 40분
 
 #### RED
 
-- [ ] 시험 5.1: `scripts/accept_acp_bridge.py`가 HTTP MCP 클라이언트로 브리지에 연결해서 도구 7개를 확인하고 `factory_doctor`를 호출한다. 결과를 `.factory/acp-bridge-acceptance.json`에 기록한다.
-- [ ] 시험 5.2: 같은 스크립트가 틀린 토큰의 거절을 확인한다.
+- [x] 시험 5.1: 수용 스크립트가 올바른 토큰으로 도구 7개와 doctor 결과를 확인하고, 토큰이 없거나 틀린 요청의 401 거절을 기록한다. 결과에 토큰 값이 없다.
+  - 파일: `tests/test_accept_acp.py`(스크립트의 `accept` 함수를 시험용 브리지에 연결해서 실행)
+- [x] 시험 5.2: 토큰이 거절되면 도구 목록 실패를 기록하고 `passed: false`를 반환한다.
+- [x] 시험 5.3: 엔진이 오류를 반환하면 `passed: false`를 반환한다.
+- [x] 구현 전 실행 결과: 스크립트가 없어 3개 시험 모두 실패
 
 #### GREEN
 
-- [ ] 작업 5.3: 수용 스크립트를 구현하고 Windows 개발 모드에서 실행한다.
-- [ ] 작업 5.4: `docs/runbooks/acceptance.md`에 ACP 연동 시나리오와 orchard 실측 항목을 추가한다. orchard 실측 항목은 VM에서 호스트 브리지 접근, ACP 툴게이트 기록, Telegram 경유 호출이다.
+- [x] 작업 5.4: `scripts/accept_acp_bridge.py`를 구현하고, Windows 개발 엔진과 실제 브리지에 실행했다. 결과는 `.factory/acp-bridge-acceptance.json`(`passed: true`, 401 거절 2건, 도구 7개, `DEVELOPMENT`)이다.
+- [x] 작업 5.5: `docs/runbooks/acceptance.md`에 ACP 시나리오 A01~A08을 추가했다. A01~A05는 개발 환경이나 시험으로 통과했고, A06~A08(게이트웨이 접근, 툴게이트 기록, Telegram, 5초 응답)은 ACP T-013 반영 전까지 BLOCKED로 기록했다.
 
 #### 품질 기준
 
-- [ ] 로컬 수용 결과 파일에 도구 7개와 거절 결과가 기록된다.
-- [ ] orchard 실측은 ACP T- 스펙이 승인되고 반영된 뒤 운영자가 진행한다. 그 전에는 완료로 표시하지 않는다.
+- [x] 로컬 수용 결과 파일에 도구 7개와 거절 결과가 기록되었다.
+- [x] 전체 시험 통과: 130개 실행, 128개 통과, Unix 전용 2개 건너뜀(검증 보완 후 136개 실행, 134개 통과)
+- [ ] orchard 실측: ACP T-013이 승인되고 반영된 뒤 운영자가 진행한다. 그 전에는 완료로 표시하지 않는다.
 
 ## 6. 위험 평가
 
@@ -260,10 +270,10 @@ uvx ruff check src tests --select F,E9
 - 단계 1: 100%
 - 단계 2: 100%
 - 단계 3: 100%
-- 단계 4: 0%
-- 단계 5: 0%
+- 단계 4: 100%
+- 단계 5: 로컬 100%, orchard 실측 대기
 
-전체: 60%
+전체: Software Factory 쪽 구현 완료, orchard 실측 대기
 
 ## 9. 메모
 
@@ -274,4 +284,7 @@ uvx ruff check src tests --select F,E9
 - 단계 3: 로컬 Hermes용 엔진(PID 24620)이 `.venv/Scripts/factory-engine.exe`를 사용 중이라 `uv sync`가 실행 명령을 다시 설치하지 못했다. 따라서 `factory-bridge.exe`는 해당 엔진을 재시작할 때 생성된다. 그 전까지는 `uv run --no-sync python -m opsctl.bridge`로 실행한다.
 - 커밋 전 독립 검증(`/verify`)에서 차단 결함은 없었고, 보완 항목 5건을 시험을 먼저 추가한 뒤 수정했다. (1) `[::]`처럼 와일드카드로 해석되는 주소를 실제 주소 해석으로 거절한다. (2) IPv6 주소는 Host 허용 목록에 대괄호 형식으로 넣는다. (3) 토큰 파일의 BOM을 무시하고, 공백, 비ASCII, 다른 인코딩을 거절한다. (4) 시간 초과된 대기 작업은 취소해서 나중에 실행되지 않게 한다. (5) 프로젝트나 설정 파일이 없으면 `Configuration file not found`를 반환한다.
 - 허용한 한계: 재적재의 진행 중 Job 확인과 목록 교체 사이에 다른 IPC 스레드가 제거 대상 프로젝트로 계획을 만들 수 있는 짧은 구간이 있다. 운영자 전용 작업이므로 현재는 허용하고, 필요해지면 계획 생성과 공유하는 잠금으로 막는다.
+- 단계 4: 브리지 연결 파일 경로는 대상 Mac 기준 경로를 명시하도록 `config_file`을 브리지 항목에 두었다. CLI는 기본값으로 실제 연결 파일 경로를 넘긴다.
+- 단계 4: principal 연결에는 역할이 1개 이상 필요하다. `acp-gateway`에는 GitHub ID가 없으므로 역할이 Council 승인 자리를 채우지 않는다.
+- 단계 4~5 커밋 전 독립 검증에서 차단 결함은 없었고, 보완 항목 6건을 시험을 먼저 추가한 뒤 수정했다. (1) 수용 스크립트가 브리지에 연결하지 못해도 실패를 결과 파일에 기록하므로, 이전 통과 결과가 남지 않는다. (2) 기존 파일 충돌을 어떤 파일도 쓰기 전에 확인한다. (3) 설치 대상이 하나도 없거나 `--bridge-file` 없이 브리지 옵션만 준 명령은 거절한다. (4) 기록된 Hermes 프로필 파일이 사라졌으면 제거 결과를 `ALREADY_REMOVED`로 보고한다. (5) 프로필 없이 다시 설치해도 이전에 등록한 Hermes 항목을 계속 기록한다. (6) 브리지 포트는 정수만 허용한다.
 - 이 계획은 Software Factory 저장소의 변경만 다룬다. ACP 저장소의 변경은 ACP 규칙에 따라 사람이 승인한 T- 스펙으로만 진행한다.

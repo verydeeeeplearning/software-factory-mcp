@@ -160,12 +160,22 @@ def unregister_hermes(config_file: Path, profile: Path, executable: Path, client
 
 
 def write_macos_plist(path: Path, **arguments) -> dict:
-    content = macos_plist(**arguments)
+    return _write_service_file(path, macos_plist(**arguments))
+
+
+def _check_service_file(path: Path, content: bytes) -> bool:
+    """Return True when the identical definition is already in place; raise on any conflict."""
     if path.is_symlink():
         raise FactoryError("CONFIG_CONFLICT", "Service file cannot be a symlink")
-    if path.exists():
-        if path.read_bytes() != content:
-            raise FactoryError("CONFIG_CONFLICT", "Existing service definition differs")
+    if not path.exists():
+        return False
+    if path.read_bytes() != content:
+        raise FactoryError("CONFIG_CONFLICT", "Existing service definition differs")
+    return True
+
+
+def _write_service_file(path: Path, content: bytes) -> dict:
+    if _check_service_file(path, content):
         return {"status": "ALREADY_PREPARED", "service_activated": False}
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("xb") as stream:
@@ -175,13 +185,35 @@ def write_macos_plist(path: Path, **arguments) -> dict:
     return {"status": "PREPARED", "path": str(path.resolve()), "service_activated": False}
 
 
-def macos_plist(executable: str, config_file: str, state_dir: str, engine_user: str,
-                engine_group: str, engine_home: str) -> bytes:
-    for value in (executable, config_file, state_dir, engine_home):
+def _check_launchd_identity(paths: tuple[str, ...], user: str, group: str) -> None:
+    for value in paths:
         if not PurePosixPath(value).is_absolute() or ".." in PurePosixPath(value).parts or any(c in value for c in "\x00\n\r"):
             raise FactoryError("INVALID_INPUT", "launchd paths must be absolute POSIX paths")
-    if engine_user == "root" or any(not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", value) for value in (engine_user, engine_group)):
-        raise FactoryError("INVALID_INPUT", "A dedicated non-root engine user/group is required")
+    if user == "root" or any(not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", value) for value in (user, group)):
+        raise FactoryError("INVALID_INPUT", "A dedicated non-root service user/group is required")
+
+
+def bridge_plist(executable: str, config_file: str, token_file: str, host: str, port: int, user: str,
+                 group: str, home: str, allowed_hosts: list[str] | None = None) -> bytes:
+    from opsctl.bridge import check_bind_host
+    _check_launchd_identity((executable, config_file, token_file, home), user, group)
+    check_bind_host(host)
+    if type(port) is not int or not 0 < port < 65536:
+        raise FactoryError("INVALID_INPUT", "The bridge port must be between 1 and 65535")
+    arguments = [executable, "--config", config_file, "--token-file", token_file, "--host", host, "--port", str(port)]
+    for value in allowed_hosts or []:
+        arguments += ["--allowed-host", value]
+    return plistlib.dumps({"Label": "com.software-factory.bridge", "UserName": user, "GroupName": group,
+        "ProgramArguments": arguments, "WorkingDirectory": home,
+        "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False}, "ThrottleInterval": 10,
+        "ProcessType": "Background", "Umask": 0o077, "ExitTimeOut": 30,
+        "EnvironmentVariables": {"HOME": home, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        "StandardOutPath": home + "/bridge.stdout.log", "StandardErrorPath": home + "/bridge.stderr.log"})
+
+
+def macos_plist(executable: str, config_file: str, state_dir: str, engine_user: str,
+                engine_group: str, engine_home: str) -> bytes:
+    _check_launchd_identity((executable, config_file, state_dir, engine_home), engine_user, engine_group)
     return plistlib.dumps({"Label": "com.software-factory.engine", "UserName": engine_user, "GroupName": engine_group,
         "ProgramArguments": [executable, "--config", config_file], "WorkingDirectory": state_dir,
         "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False}, "ThrottleInterval": 10,
@@ -240,46 +272,82 @@ def _engine_stopped(state_dir: Path) -> bool:
         return False
 
 
-def install(config_file: Path, profile: Path, executable: Path, client_file: Path, *, service: dict | None = None) -> dict:
-    """Idempotent: re-running with the same inputs reports existing registrations without rewriting them."""
+def install(config_file: Path, profile: Path | None, executable: Path, client_file: Path, *,
+            service: dict | None = None, bridge: dict | None = None) -> dict:
+    """Idempotent: re-running with the same inputs reports existing registrations without rewriting them.
+
+    Without a Hermes profile only the client connection file is written; the ACP gateway reaches the
+    engine through the bridge service instead of a Hermes MCP entry.
+    """
     from opsctl.config import settings
     config = settings(config_file)
-    hermes = register_hermes(config_file, profile, executable, client_file)
-    service_result, service_file = None, None
-    if service:
-        arguments = dict(service)
-        service_file = Path(arguments.pop("destination"))
-        service_result = write_macos_plist(service_file, **arguments)
+    if not (profile or service or bridge):
+        raise FactoryError("INVALID_INPUT", "Nothing to install: give a Hermes profile, an engine service or a bridge")
+    if bridge and service and bridge["user"] == service["engine_user"]:
+        raise FactoryError("INVALID_INPUT", "The bridge needs its own OS user so the engine can bind it to a principal")
+    service_file = Path(service["destination"]) if service else None
+    bridge_file = Path(bridge["destination"]) if bridge else None
+    # Build both definitions first so an invalid one changes nothing.
+    service_content = macos_plist(**{k: v for k, v in service.items() if k != "destination"}) if service else None
+    bridge_content = bridge_plist(**{k: v for k, v in bridge.items() if k != "destination"}) if bridge else None
+    for path, content in ((service_file, service_content), (bridge_file, bridge_content)):
+        if path:
+            _check_service_file(path, content)
+    previous = _record(config.state_dir) or {}
+    if profile:
+        profile_record = str(profile.resolve())
+        hermes = register_hermes(config_file, profile, executable, client_file)
+    else:
+        profile_record = None
+        if previous.get("status") == "INSTALLED" and previous.get("hermes_profile"):
+            profile_record = previous["hermes_profile"]  # Keep tracking an entry an earlier install registered.
+        write_client_config(config, client_file)
+        hermes = None
+    service_result = _write_service_file(service_file, service_content) if service else None
+    bridge_result = _write_service_file(bridge_file, bridge_content) if bridge else None
     record = {"status": "INSTALLED", "package_version": __version__, "package_schema": state.SCHEMA_VERSION,
-              "installed_at": time.time(), "hermes_profile": str(profile.resolve()),
+              "installed_at": time.time(), "hermes_profile": profile_record,
               "mcp_executable": str(executable.resolve()), "client_config": str(client_file.resolve()),
               "service_file": str(service_file.resolve()) if service_file else None,
-              "service_sha256": _sha256(service_file) if service_file else None}
+              "service_sha256": _sha256(service_file) if service_file else None,
+              "bridge_file": str(bridge_file.resolve()) if bridge_file else None,
+              "bridge_sha256": _sha256(bridge_file) if bridge_file else None}
     _save_record(config.state_dir, record)
-    return {"status": "INSTALLED", "hermes": hermes, "service": service_result, "engine_state_preserved": True,
-            "next_action": "Load the prepared service as the engine user, then run opsctl doctor"}
+    return {"status": "INSTALLED", "hermes": hermes, "service": service_result, "bridge": bridge_result,
+            "engine_state_preserved": True,
+            "next_action": "Load the prepared services as their users, then run opsctl doctor"}
 
 
-def uninstall(config_file: Path, profile: Path, executable: Path, client_file: Path) -> dict:
+def _remove_owned(path_value: str | None, digest: str | None) -> dict | None:
+    """Delete a file install wrote, unless it is gone or someone changed it since."""
+    if not path_value:
+        return None
+    path = Path(path_value)
+    if not path.exists():
+        return {"status": "ALREADY_REMOVED"}
+    if path.is_symlink() or _sha256(path) != digest:
+        return {"status": "PRESERVED_CHANGED", "path": str(path)}
+    path.unlink()
+    return {"status": "REMOVED", "path": str(path)}
+
+
+def uninstall(config_file: Path, profile: Path | None, executable: Path, client_file: Path) -> dict:
     """Remove only what install created; database, artifacts, backups and Git results stay in place."""
     from opsctl.config import settings
     config = settings(config_file)
     config.state_dir.mkdir(parents=True, exist_ok=True)
     with EngineLock(config.state_dir / "engine.lock"):
-        hermes = unregister_hermes(config_file, profile, executable, client_file)
         record = _record(config.state_dir) or {}
-        service = None
-        if record.get("service_file"):
-            path = Path(record["service_file"])
-            if not path.exists():
-                service = {"status": "ALREADY_REMOVED"}
-            elif path.is_symlink() or _sha256(path) != record.get("service_sha256"):
-                service = {"status": "PRESERVED_CHANGED", "path": str(path)}
-            else:
-                path.unlink()
-                service = {"status": "REMOVED", "path": str(path)}
+        recorded = Path(record["hermes_profile"]) if record.get("hermes_profile") else None
+        if not profile and recorded and not recorded.exists():
+            hermes = {"status": "ALREADY_REMOVED"}
+        else:
+            profile = profile or recorded
+            hermes = unregister_hermes(config_file, profile, executable, client_file) if profile else None
+        service = _remove_owned(record.get("service_file"), record.get("service_sha256"))
+        bridge = _remove_owned(record.get("bridge_file"), record.get("bridge_sha256"))
         _save_record(config.state_dir, {**record, "status": "REMOVED", "removed_at": time.time()})
-    return {"status": "REMOVED", "hermes": hermes, "service": service, "state_preserved": True,
+    return {"status": "REMOVED", "hermes": hermes, "service": service, "bridge": bridge, "state_preserved": True,
             "preserved": ["state.db", "artifacts", "workspaces", "backups", "client configuration"],
             "next_action": "Unload any loaded launchd job; delete preserved state only by a separate explicit decision"}
 

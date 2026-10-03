@@ -69,13 +69,18 @@ def main(argv=None) -> None:
         command.add_argument("--client-config", type=Path)
     for name in ("install", "uninstall"):
         command = commands.add_parser(name)
-        command.add_argument("--profile", type=Path, required=True)
+        command.add_argument("--profile", type=Path, help="Hermes profile; omit when clients reach the engine through the ACP bridge")
         command.add_argument("--mcp-executable", type=Path,
                              default=Path(sys.executable).parent / ("factory-mcp.exe" if os.name == "nt" else "factory-mcp"))
         command.add_argument("--client-config", type=Path)
         if name == "install":
             for option in ("service-file", "engine-executable", "service-settings", "service-state", "user", "group", "home"):
                 command.add_argument("--" + option)
+            for option in ("bridge-file", "bridge-executable", "bridge-token-file", "bridge-host",
+                           "bridge-user", "bridge-group", "bridge-home"):
+                command.add_argument("--" + option)
+            command.add_argument("--bridge-port", type=int, default=8765)
+            command.add_argument("--bridge-allowed-host", action="append", default=[])
     upgraded = commands.add_parser("upgrade")
     upgraded.add_argument("--key-file", type=Path)
     upgraded.add_argument("--backup-dir", type=Path)
@@ -126,7 +131,21 @@ def main(argv=None) -> None:
                                    engine_user=args.user, engine_group=args.group, engine_home=args.home)
                     if any(value is None for value in service.values()):
                         raise FactoryError("INVALID_INPUT", "Service installation requires every service option")
-                result = install.install(args.config, args.profile, args.mcp_executable, client_file, service=service)
+                bridge = None
+                stray = [args.bridge_executable, args.bridge_token_file, args.bridge_host, args.bridge_user,
+                         args.bridge_group, args.bridge_home, *args.bridge_allowed_host]
+                if args.bridge_file:
+                    bridge = dict(destination=Path(args.bridge_file), executable=args.bridge_executable,
+                                  config_file=str(client_file.resolve()), token_file=args.bridge_token_file,
+                                  host=args.bridge_host, port=args.bridge_port,
+                                  user=args.bridge_user, group=args.bridge_group, home=args.bridge_home,
+                                  allowed_hosts=args.bridge_allowed_host)
+                    if any(value is None for value in bridge.values()):
+                        raise FactoryError("INVALID_INPUT", "Bridge installation requires every bridge option")
+                elif any(value is not None for value in stray):
+                    raise FactoryError("INVALID_INPUT", "Bridge options require --bridge-file")
+                result = install.install(args.config, args.profile, args.mcp_executable, client_file,
+                                         service=service, bridge=bridge)
         elif args.command == "upgrade":
             from opsctl.install import upgrade
             result = upgrade(args.config, backup_key_file=args.key_file, backup_dir=args.backup_dir)

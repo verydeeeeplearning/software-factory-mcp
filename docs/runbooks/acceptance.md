@@ -27,6 +27,21 @@ Status meanings: `PASS (dev)` means the behaviour passed on this Windows develop
 | S19 | Token expiry and GitHub errors | PASS (tests) | Mocked HTTP 401 refresh, 403/429 classification; live GitHub BLOCKED. |
 | S20 | Unbounded output, partial JSON | PASS (tests) | Real process output-flood and timeout tests. |
 
+## ACP gateway integration (A01–A08)
+
+Scope: [the ACP integration ADR](../decisions/acp-integration.md) and [runbook](acp-integration.md). The ACP-side registration (T-013) is a draft awaiting approval in the ACP repository, so gateway, ToolGate and Telegram scenarios cannot run yet.
+
+| ID | Scenario | Status | Evidence |
+|---|---|---|---|
+| A01 | Bridge refuses requests without, or with a wrong, origin token | PASS (dev) | `scripts/accept_acp_bridge.py` against a real development engine: missing and wrong token both 401 (`.factory/acp-bridge-acceptance.json`); token absent from evidence and logs (`test_bridge`). |
+| A02 | Authenticated HTTP client discovers exactly the seven tools; doctor reaches the engine | PASS (dev) | Same evidence: seven tools, `doctor_status=DEVELOPMENT`. Tool definitions equal the stdio server's (`test_bridge`). |
+| A03 | Unexpected Host header, wildcard bind, unsafe token file, slow engine | PASS (tests) | Host 421, wildcard spellings refused by resolution, BOM/whitespace/encoding rules, timed-out queued calls cancelled (`test_bridge`). |
+| A04 | Add a repository without restarting the engine | PASS (dev) | `opsctl register` then `opsctl reload` on a running development engine added `second-app`; invalid files and removal of projects with open Jobs refused (`test_projects_reload`). |
+| A05 | Bridge launchd install, idempotent rerun, changed-file preservation, uninstall without a Hermes profile | PASS (tests) | `test_install` `BridgeInstallTests`; launchd paths are POSIX-only, so the real install runs on the Mac. |
+| A06 | ACP gateway reaches the bridge from the Colima VM; ToolGate records each call | BLOCKED | Needs T-013 in ACP and the measured VM-to-host address on the Mac mini. |
+| A07 | Operator-only Telegram through Hermes; other Telegram users get no response | BLOCKED | Needs T-013, ADR-0016 and the operator's decision on the council H exception. |
+| A08 | `factory_start` answers within 5 seconds through the gateway | BLOCKED | Measured on the Mac after A06. Locally, plan and start enqueue and return immediately. |
+
 ## Gates
 
 G0 (accounts and compatibility) is partial: the Hermes and Claude routes work locally, while the Codex patch policy is unresolved. G1 (isolation) and G2 (project permissions) are BLOCKED until the Mac, GitHub App and test repository are connected. G3 cannot pass before S04, S12 and S13 pass on the target. G4 (production) stays closed: every Release environment ships disabled until the evidence in the [release-gate ADR](../decisions/release-gate.md) exists.
