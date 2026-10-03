@@ -8,11 +8,13 @@ The engine publishes branches, Draft PRs and plan Issues only through a GitHub A
 
 ## 1. Create the App (operator, in the browser)
 
+Done on 2026-10-03: App `sw-factory-verydeeeeplearning` (App ID `5173017`), installed on `factory-sandbox` only (installation ID `167450393`). The steps below remain for rotation or re-creation.
+
 Open <https://github.com/settings/apps/new> while signed in as the repository owner and set:
 
 | Field | Value |
 |---|---|
-| GitHub App name | `software-factory-<owner>` (must be unique on GitHub) |
+| GitHub App name | `sw-factory-<owner>` (unique on GitHub, at most 34 characters) |
 | Homepage URL | `https://github.com/verydeeeeplearning/software-factory-mcp` |
 | Webhook | Uncheck **Active**. The engine polls; it has no public endpoint. |
 | Repository permissions | Contents: Read and write. Issues: Read and write. Pull requests: Read and write. Checks: Read-only. Actions: Read-only. Metadata: Read-only (required). |
@@ -75,8 +77,8 @@ worker: {provider: claude, executable: claude, mode: native-development}
 github:
   owner: verydeeeeplearning
   repository: factory-sandbox
-  app_id: <App ID>
-  installation_id: <installation ID>
+  app_id: 5173017
+  installation_id: 167450393
   private_key_file: /Users/agentops/.config/software-factory/github-app.pem
   required_checks: [test]
   plan_approver_ids: [35017251]

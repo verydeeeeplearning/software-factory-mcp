@@ -23,7 +23,7 @@ The approved implementation plan is in [.omx/plans/software-factory-mcp-implemen
 
 Release, incident and evaluation methods are operator IPC methods (`opsctl call ...`), not additional Hermes tools. macOS/container isolation, live GitHub/PR/release acceptance and Codex live coding are not claimed complete; the Claude adapter has completed a real edit on a synthetic repository only. Windows development results do not certify production isolation.
 
-Work continues at the user's request. See [implementation progress](docs/implementation-progress.md) for runtime handles and remaining work, and the [acceptance record](docs/runbooks/acceptance.md) for the status of each first-release scenario.
+Work continues at the user's request. See [implementation progress](docs/implementation-progress.md) for runtime handles and remaining work, and the [acceptance record](docs/runbooks/acceptance.md) for the status of each first-release scenario. Deployment to the Mac mini starts from the [handover](docs/handover/macmini-deployment.md).
 
 ## Quick start
 
