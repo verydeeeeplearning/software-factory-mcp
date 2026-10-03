@@ -1,9 +1,8 @@
 """Controller-only GitHub App authentication and idempotent shared records."""
 import time
 from datetime import datetime, timezone
-from pathlib import Path
-from urllib.parse import quote
 from typing import Callable
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -12,10 +11,18 @@ from opsctl.errors import FactoryError
 from opsctl.models import GitHubConfig
 from opsctl.workspace import SHA
 
+PERMISSIONS = {
+    "development": {"contents": "write", "issues": "write", "pull_requests": "write", "checks": "read", "actions": "read"},
+    # Release tokens can dispatch the registered workflow but cannot write code or workflow files.
+    "release": {"contents": "read", "issues": "write", "checks": "read", "actions": "write", "deployments": "read"},
+}
+
 
 class GitHub:
-    def __init__(self, config: GitHubConfig, *, transport: httpx.BaseTransport | None = None):
+    def __init__(self, config: GitHubConfig, *, transport: httpx.BaseTransport | None = None,
+                 purpose: str = "development"):
         self.config = config
+        self.permissions = PERMISSIONS[purpose]
         self.http = httpx.Client(base_url="https://api.github.com", timeout=20, transport=transport,
             follow_redirects=False, headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10"})
         self.token: str | None = None
@@ -40,9 +47,7 @@ class GitHub:
                                 path.read_bytes(), algorithm="RS256")
             response = self.http.post(f"/app/installations/{self.config.installation_id}/access_tokens",
                 headers={"Authorization": f"Bearer {signed}"},
-                json={"repositories": [self.config.repository], "permissions": {
-                    "contents": "write", "issues": "write", "pull_requests": "write",
-                    "checks": "read", "actions": "read"}})
+                json={"repositories": [self.config.repository], "permissions": self.permissions})
         except (OSError, ValueError, jwt.PyJWTError, httpx.HTTPError) as exc:
             raise FactoryError("AUTH_REQUIRED", "GitHub App authentication failed") from exc
         self._check(response)
@@ -112,7 +117,10 @@ class GitHub:
         return f"<!-- software-factory:{kind}:{identity}:{digest} -->"
 
     def plan_issue(self, plan_id: str, digest: str, title: str, body: str) -> dict:
-        marker = self.marker("plan", plan_id, digest)
+        return self.shared_issue("plan", plan_id, digest, title, body)
+
+    def shared_issue(self, kind: str, identity: str, digest: str, title: str, body: str) -> dict:
+        marker = self.marker(kind, identity, digest)
         for issue in self.list_pages(f"{self.repository_path}/issues", params={"state": "all"}):
             if marker in (issue.get("body") or "") and "pull_request" not in issue:
                 if issue["body"] != body + "\n\n" + marker:
@@ -120,30 +128,38 @@ class GitHub:
                 return issue
         return self.request("POST", f"{self.repository_path}/issues", data={"title": title[:200], "body": body + "\n\n" + marker})
 
-    def plan_approvals(self, issue_number: int, plan_id: str, digest: str,
-                       allowed_actor_ids: set[int], ttl_seconds: int, not_before: float,
-                       expected_body: str) -> list[dict]:
+    def plan_decisions(self, *args) -> list[dict]:
+        return self.decisions("plan", *args)
+
+    def decisions(self, kind: str, issue_number: int, identity: str, digest: str,
+                  allowed_actor_ids: set[int], ttl_seconds: int, not_before: float,
+                  expected_body: str) -> list[dict]:
+        """Approve/reject commands by allowed human actors, bound to the exact digest and unedited."""
         issue = self.request("GET", f"{self.repository_path}/issues/{issue_number}")
         if (issue.get("state") != "open"
-                or issue.get("body") != expected_body + "\n\n" + self.marker("plan", plan_id, digest)):
+                or issue.get("body") != expected_body + "\n\n" + self.marker(kind, identity, digest)):
             return []
-        approvals = []
+        decisions = []
         now = datetime.now(timezone.utc).timestamp()
+        commands = {f"/factory-approve {digest}": "approve", f"/factory-reject {digest}": "reject"}
         for comment in self.list_pages(f"{self.repository_path}/issues/{issue_number}/comments"):
             user = comment.get("user") or {}
             actor_id = user.get("id")
-            if (user.get("type") == "User" and actor_id in allowed_actor_ids
-                    and (comment.get("body") or "").strip() == f"/factory-approve {digest}"):
+            decision = commands.get((comment.get("body") or "").strip())
+            if user.get("type") == "User" and actor_id in allowed_actor_ids and decision:
                 try:
                     created = datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00")).timestamp()
                     updated = datetime.fromisoformat(comment["updated_at"].replace("Z", "+00:00")).timestamp()
                 except (KeyError, ValueError, TypeError):
                     continue
-                # Edits cannot create a fresh approval with an old actor/timestamp.
+                # Edits cannot create a fresh decision with an old actor/timestamp.
                 if created == updated and not_before <= created <= now < created + ttl_seconds:
-                    approvals.append({"actor_id": actor_id, "expires_at": created + ttl_seconds,
-                                      "source_ref": comment["html_url"]})
-        return approvals
+                    decisions.append({"actor_id": actor_id, "decision": decision, "decided_at": created,
+                                      "expires_at": created + ttl_seconds, "source_ref": comment["html_url"]})
+        return decisions
+
+    def plan_approvals(self, *args) -> list[dict]:
+        return [d for d in self.plan_decisions(*args) if d["decision"] == "approve"]
 
     def draft_pr(self, job_id: str, result_sha: str, branch: str, base: str, title: str, body: str,
                  before_create: Callable[[], None] | None = None) -> dict:
@@ -171,6 +187,32 @@ class GitHub:
         if len(matches) > 1:
             raise FactoryError("EVIDENCE_MISMATCH", "Multiple PRs match one publication intent")
         return matches[0] if matches else None
+
+    @staticmethod
+    def _workflow_file(workflow: str) -> str:
+        return quote(workflow.rsplit("/", 1)[-1], safe="")
+
+    def dispatch_workflow(self, workflow: str, ref: str, inputs: dict[str, str],
+                          before_send: Callable[[], None] | None = None) -> None:
+        self.request("POST", f"{self.repository_path}/actions/workflows/{self._workflow_file(workflow)}/dispatches",
+                     data={"ref": ref, "inputs": inputs}, before_send=before_send)
+
+    def workflow_runs(self, workflow: str, ref: str) -> list[dict]:
+        data = self.request("GET", f"{self.repository_path}/actions/workflows/{self._workflow_file(workflow)}/runs",
+                            params={"event": "workflow_dispatch", "branch": ref, "per_page": 100})
+        return [{key: run.get(key) for key in ("id", "display_title", "path", "head_branch", "event", "status",
+                                                "conclusion", "html_url")} for run in data.get("workflow_runs", [])]
+
+    def deployments(self, environment: str) -> list[dict]:
+        result = []
+        for item in self.list_pages(f"{self.repository_path}/deployments", params={"environment": environment}):
+            try:
+                created = datetime.fromisoformat(item["created_at"].replace("Z", "+00:00")).timestamp()
+            except (KeyError, ValueError, TypeError, AttributeError):
+                created = float("inf")  # Unknown time is treated as new, so it is checked.
+            payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+            result.append({"sha": item.get("sha"), "created_at": created, "payload": payload})
+        return result
 
     def ci(self, result_sha: str) -> dict:
         if not SHA.fullmatch(result_sha):

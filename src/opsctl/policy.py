@@ -11,9 +11,54 @@ def matches(path: str, patterns: list[str]) -> bool:
                for pattern in patterns)
 
 
-def authorize(project: Project, principal: str) -> None:
+def authorize(project: Project, principal: str, *, operate: bool = False) -> None:
     if principal not in project.read_principals:
         raise FactoryError("NOT_AUTHORIZED", "Principal cannot access this project")
+    if operate and project.operate_principals is not None and principal not in project.operate_principals:
+        raise FactoryError("NOT_AUTHORIZED", "Principal can read but not operate this project")
+
+
+def _static_prefix(pattern: str) -> str:
+    for index, char in enumerate(pattern):
+        if char in "*?[":
+            return pattern[:index]
+    return pattern
+
+
+def overlaps(left: list[str], right: list[str]) -> bool:
+    """Conservative glob intersection: unsure cases count as overlapping and therefore serialize."""
+    for a in left:
+        for b in right:
+            pa, pb = _static_prefix(a), _static_prefix(b)
+            if pa.startswith(pb) or pb.startswith(pa) or matches(a, [b]) or matches(b, [a]):
+                return True
+    return False
+
+
+def scope(project: Project, task: dict | None, command_ids: set[str]) -> list[dict]:
+    """Locks a Run holds: edited paths, the shared-contract lock, and exclusive verification resources."""
+    items = []
+    if task:
+        items += [{"kind": "path", "project": project.project_id, "pattern": p} for p in task["allowed_paths"]]
+        if project.contract_paths and overlaps(task["allowed_paths"], project.contract_paths):
+            items.append({"kind": "contract", "project": project.project_id})
+    items += [{"kind": "resource", "key": f"{project.project_id}:{c.id}"}
+              for c in project.test_commands if c.exclusive and c.id in command_ids]
+    return items
+
+
+def conflicts(left: list[dict], right: list[dict]) -> bool:
+    for a in left:
+        for b in right:
+            if a["kind"] != b["kind"]:
+                continue
+            if a["kind"] == "resource" and a["key"] == b["key"]:
+                return True
+            if a["kind"] == "contract" and a["project"] == b["project"]:
+                return True
+            if a["kind"] == "path" and a["project"] == b["project"] and overlaps([a["pattern"]], [b["pattern"]]):
+                return True
+    return False
 
 
 def validate_plan(project: Project, plan: dict) -> None:

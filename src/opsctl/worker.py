@@ -6,7 +6,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 from uuid import uuid4
 
 from pydantic import Field
@@ -21,6 +21,18 @@ class ImplementationResult(StrictModel):
     completed: bool
     summary: str = Field(min_length=1, max_length=6000)
     known_limits: list[str]
+
+
+class Finding(StrictModel):
+    path: str = Field(max_length=400)
+    severity: Literal["blocker", "major", "minor"]
+    message: str = Field(min_length=1, max_length=2000)
+
+
+class ReviewResult(StrictModel):
+    verdict: Literal["approve", "changes_requested"]
+    summary: str = Field(min_length=1, max_length=6000)
+    findings: list[Finding] = Field(max_length=50)
 
 
 def executable_prefix(executable: str) -> list[str]:
@@ -208,6 +220,15 @@ def classify(result: dict) -> str:
     return "WORKER_FAILED" if result["exit_code"] else "OK"
 
 
+def diagnose(run_dir: Path, code: str, result: dict) -> None:
+    """Keep a redacted, bounded tail of a failed CLI run for the operator; never fed back to a model."""
+    from opsctl.evidence import redact
+    tail = lambda text: redact(text[-4000:])
+    (run_dir / "worker-diagnostic.json").write_text(json.dumps({
+        "error_code": code, "exit_code": result["exit_code"], "wall_seconds": result.get("wall_seconds"),
+        "stdout_tail": tail(result["stdout"]), "stderr_tail": tail(result["stderr"])}, indent=2), encoding="utf-8")
+
+
 async def execute_direct(profile: WorkerProfile, worktree: Path, prompt: str,
                   output_model: type[StrictModel], cancelled: Callable[[], bool],
                   on_start: Callable[[dict], None], *, planning: bool = False) -> tuple[StrictModel, dict]:
@@ -237,6 +258,7 @@ async def execute_direct(profile: WorkerProfile, worktree: Path, prompt: str,
                                    stdin=prompt, on_start=on_start)
         code = classify(result)
         if code != "OK":
+            diagnose(run_dir, code, result)
             raise FactoryError(code, "Claude Code did not complete successfully", retryable=code in {"TIMEOUT", "WORKER_FAILED"})
         try:
             response = json.loads(result["stdout"])
@@ -271,6 +293,7 @@ async def execute_direct(profile: WorkerProfile, worktree: Path, prompt: str,
                                stdin=prompt, on_start=on_start, env=child_env)
     code = classify(result)
     if code != "OK":
+        diagnose(run_dir, code, result)
         raise FactoryError(code, "Coding CLI did not complete successfully", retryable=code in {"TIMEOUT", "WORKER_FAILED"})
     if not output_file.is_file() or output_file.stat().st_size > 2_000_000:
         raise FactoryError("INVALID_WORKER_OUTPUT", "CLI result file is missing or too large")
@@ -283,16 +306,20 @@ async def execute_direct(profile: WorkerProfile, worktree: Path, prompt: str,
 
 async def execute(profile: WorkerProfile, worktree: Path, prompt: str,
                   output_model: type[StrictModel], cancelled: Callable[[], bool],
-                  on_start: Callable[[dict], None], *, planning: bool = False, recover: bool = False):
-    from opsctl.supervisor import Request, execute as supervised
+                  on_start: Callable[[dict], None], *, planning: bool = False, recover: bool = False,
+                  stage: str = "worker"):
+    from opsctl.supervisor import Request
+    from opsctl.supervisor import execute as supervised
     request = Request(kind="worker", cwd=worktree, timeout=profile.max_wall_seconds, profile=profile,
                       prompt=prompt, output_model=output_model.__name__, planning=planning)
-    result = await supervised(request, "worker", cancelled, on_start, recover=recover)
+    result = await supervised(request, stage, cancelled, on_start, recover=recover)
     return output_model.model_validate(result["value"]), result["logs"]
 
 
 async def verify_command(argv: list[str], worktree: Path, timeout: float, command_id: str,
-                         cancelled: Callable[[], bool], on_start: Callable[[dict], None], *, recover=False):
-    from opsctl.supervisor import Request, execute as supervised
+                         cancelled: Callable[[], bool], on_start: Callable[[dict], None], *, recover=False,
+                         stage: str = "verify-"):
+    from opsctl.supervisor import Request
+    from opsctl.supervisor import execute as supervised
     return await supervised(Request(kind="command", cwd=worktree, timeout=timeout, argv=argv),
-                            "verify-" + command_id, cancelled, on_start, recover=recover)
+                            stage + command_id, cancelled, on_start, recover=recover)

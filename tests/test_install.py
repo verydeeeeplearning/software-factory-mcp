@@ -63,7 +63,7 @@ class InstallTests(unittest.TestCase):
             public = config.client(client_file)
             self.assertNotIn("projects", public.model_dump())
             self.assertNotIn("principal", public.model_dump())
-            server = IPCServer(engine, lambda method, args: {"status": "OK", "method": method})
+            server = IPCServer(engine, lambda method, args, caller: {"status": "OK", "method": method})
             server.start()
             try:
                 self.assertEqual("OK", call(public, "factory_doctor", {})["status"])
@@ -80,3 +80,120 @@ class InstallTests(unittest.TestCase):
         self.assertEqual("/Users/agentops", data["EnvironmentVariables"]["HOME"])
         with self.assertRaises(FactoryError):
             macos_plist("/opt/factory/bin/factory-engine", "/opt/factory/settings.yaml", "/var/db/software-factory", "root", "wheel", "/var/root")
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="factory-lifecycle-")
+        self.root = Path(self.tmp.name)
+        self.settings = self.root / "settings.yaml"
+        self.settings.write_text(yaml.safe_dump({"schema_version": "1", "state_dir": "state",
+            "principal": "local-operator", "development": True}), encoding="utf-8")
+        self.profile = self.root / "hermes.yaml"
+        self.original = "# operator\nmodel:\n  provider: openai-codex\nmcp_servers:\n  other:\n    command: other\n"
+        self.profile.write_text(self.original, encoding="utf-8")
+        self.executable = self.root / "factory-mcp"
+        self.executable.write_text("placeholder", encoding="utf-8")
+        self.client = self.root / "client.yaml"
+        self.service = dict(destination=self.root / "service.plist", executable="/opt/factory/bin/factory-engine",
+            config_file="/opt/factory/settings.yaml", state_dir="/var/db/software-factory", engine_user="agentops",
+            engine_group="agentops", engine_home="/Users/agentops")
+        self.state = config.settings(self.settings).state_dir
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def install(self):
+        from opsctl.install import install
+        return install(self.settings, self.profile, self.executable, self.client, service=self.service)
+
+    def test_install_is_idempotent_and_uninstall_preserves_evidence(self):
+        from opsctl.install import installation_status, uninstall
+        from opsctl.state import Store
+        self.assertEqual("NOT_INSTALLED", installation_status(self.settings)["status"])
+        first = self.install()
+        self.assertEqual("INSTALLED", first["status"])
+        self.assertEqual(("REGISTERED", "PREPARED"), (first["hermes"]["status"], first["service"]["status"]))
+        again = self.install()
+        self.assertEqual(("ALREADY_REGISTERED", "ALREADY_PREPARED"), (again["hermes"]["status"], again["service"]["status"]))
+        Store(self.state / "state.db")
+        (self.state / "artifacts").mkdir()
+        (self.state / "artifacts" / "evidence.json").write_text("{}", encoding="utf-8")
+        self.assertEqual("ENGINE_STOPPED", installation_status(self.settings)["status"])
+        removed = uninstall(self.settings, self.profile, self.executable, self.client)
+        self.assertEqual("REMOVED", removed["status"])
+        self.assertFalse(self.service["destination"].exists())
+        self.assertTrue((self.state / "state.db").exists())
+        self.assertTrue((self.state / "artifacts" / "evidence.json").exists())
+        self.assertEqual(yaml.safe_load(self.original), yaml.safe_load(self.profile.read_text(encoding="utf-8")))
+        self.assertIn("# operator", self.profile.read_text(encoding="utf-8"))
+        status = installation_status(self.settings)
+        self.assertEqual("REMOVED", status["status"])
+        self.assertTrue(status["state_preserved"])
+        self.assertEqual("INSTALLED", self.install()["status"])
+
+    def test_uninstall_refuses_while_engine_runs_and_keeps_changed_service_files(self):
+        from opsctl.install import installation_status, uninstall
+        from opsctl.ipc import EngineLock
+        self.install()
+        before = self.profile.read_bytes()
+        with EngineLock(self.state / "engine.lock"):
+            self.assertEqual("ENGINE_RUNNING_OR_UNRESPONSIVE", installation_status(self.settings)["status"])
+            with self.assertRaises(FactoryError) as error:
+                uninstall(self.settings, self.profile, self.executable, self.client)
+            self.assertEqual("ENGINE_ALREADY_RUNNING", error.exception.code)
+        self.assertEqual(before, self.profile.read_bytes())
+        self.service["destination"].write_bytes(b"operator edited")
+        result = uninstall(self.settings, self.profile, self.executable, self.client)
+        self.assertEqual("PRESERVED_CHANGED", result["service"]["status"])
+        self.assertEqual(b"operator edited", self.service["destination"].read_bytes())
+
+    def test_upgrade_backs_up_migrates_and_rolls_back_on_failure(self):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+        from opsctl import state
+        from opsctl.install import upgrade
+        from opsctl.state import SCHEMA_VERSION, Store
+        with patch.object(state, "MIGRATIONS", state.MIGRATIONS[:-1]), \
+                patch.object(state, "SCHEMA_VERSION", SCHEMA_VERSION - 1):
+            store = Store(self.state / "state.db")  # The previous package's schema.
+        with closing(sqlite3.connect(store.path)) as db:
+            db.execute("CREATE TABLE marker(value TEXT)")
+            db.execute("INSERT INTO marker VALUES('kept')")
+            db.commit()
+        key = self.root / "private" / "backup.key"
+        with patch.object(state, "MIGRATIONS", state.MIGRATIONS + ("999_missing.sql",)), \
+                patch.object(state, "SCHEMA_VERSION", SCHEMA_VERSION + 1):
+            failed = upgrade(self.settings, backup_key_file=key, backup_dir=self.root / "backups")
+        self.assertEqual(("FAILED", True), (failed["status"], failed["rolled_back"]))
+        with closing(sqlite3.connect(store.path)) as db:
+            self.assertEqual(SCHEMA_VERSION - 1, db.execute("PRAGMA user_version").fetchone()[0])
+            self.assertEqual("kept", db.execute("SELECT value FROM marker").fetchone()[0])
+        self.assertTrue(Path(failed["backup"]["path"]).is_file())
+        result = upgrade(self.settings, backup_key_file=key, backup_dir=self.root / "backups")
+        self.assertEqual(("UPGRADED", SCHEMA_VERSION - 1, SCHEMA_VERSION),
+                         (result["status"], result["from_schema"], result["to_schema"]))
+        self.assertEqual("ALREADY_CURRENT", upgrade(self.settings)["status"])
+        from opsctl.recovery import restore_backup
+        restored = restore_backup(Path(result["backup"]["path"]), self.root / "restored", key)
+        with closing(sqlite3.connect(Path(restored["state_dir"]) / "state.db")) as db:
+            self.assertEqual(SCHEMA_VERSION - 1, db.execute("PRAGMA user_version").fetchone()[0])
+
+    def test_upgrade_refuses_newer_schema_and_running_engine(self):
+        import sqlite3
+        from contextlib import closing
+        from opsctl.install import upgrade
+        from opsctl.ipc import EngineLock
+        from opsctl.state import Store
+        store = Store(self.state / "state.db")
+        with EngineLock(self.state / "engine.lock"):
+            with self.assertRaises(FactoryError) as error:
+                upgrade(self.settings)
+            self.assertEqual("ENGINE_ALREADY_RUNNING", error.exception.code)
+        with closing(sqlite3.connect(store.path)) as db:
+            db.execute("PRAGMA user_version = 99")
+            db.commit()
+        with self.assertRaises(FactoryError) as error:
+            upgrade(self.settings)
+        self.assertEqual("SCHEMA_MISMATCH", error.exception.code)

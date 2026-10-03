@@ -2,18 +2,18 @@ import asyncio
 import os
 import re
 import shlex
-import sys
 import subprocess
+import sys
 from pathlib import Path
 from typing import Callable
 
+from opsctl import supervisor
 from opsctl.errors import FactoryError
 from opsctl.github import GitHub
 from opsctl.models import Project
 from opsctl.state import Store
-from opsctl import supervisor
 from opsctl.worker import run_command
-from opsctl.workspace import SHA, git, verify_commit, verify_checkout
+from opsctl.workspace import SHA, git, verify_checkout, verify_commit
 
 
 def scanner(project: Project, repo: Path, base_sha: str, result_sha: str, fence: Callable[[], None] | None = None,

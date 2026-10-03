@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import sqlite3
 import sys
 import tempfile
 import time
@@ -15,11 +14,11 @@ from pydantic import ValidationError
 from opsctl import config
 from opsctl.engine import Engine
 from opsctl.errors import FactoryError
-from opsctl.evidence import Artifacts, redact, scan_commits
+from opsctl.evidence import Artifacts, scan_commits
 from opsctl.ipc import EngineLock, IPCServer, call
 from opsctl.models import PlanInput, PlanResult, StartInput
 from opsctl.policy import delegated, validate_plan
-from opsctl.state import Store
+from opsctl.state import SCHEMA_VERSION, Store
 from opsctl import workspace, worker
 from support import fixture, plan_result, save_config
 
@@ -77,7 +76,7 @@ class CoreTests(unittest.TestCase):
                 stores = list(pool.map(lambda _: Store(path), range(4)))
             for store in stores:
                 with store.transaction() as db:
-                    self.assertEqual(3, db.execute("PRAGMA user_version").fetchone()[0])
+                    self.assertEqual(SCHEMA_VERSION, db.execute("PRAGMA user_version").fetchone()[0])
                     self.assertEqual(1, db.execute("SELECT COUNT(*) FROM runtime_control").fetchone()[0])
 
     def test_plan_and_repeated_start_share_one_job(self):
@@ -145,6 +144,37 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(FactoryError) as error:
             scan_commits(wt, base, final)
         self.assertEqual("SECRET_DETECTED", error.exception.code)
+
+    def test_failed_cli_keeps_a_bounded_redacted_diagnostic(self):
+        run = self.root / "RUN-diagnostic"
+        run.mkdir()
+        worker.diagnose(run, "WORKER_FAILED", {"exit_code": 1, "wall_seconds": 2.5, "stdout": "x" * 9000,
+                                                "stderr": "Bearer abcdefghijklmnopqrstuvwxyz0123 usage"})
+        data = json.loads((run / "worker-diagnostic.json").read_text(encoding="utf-8"))
+        self.assertEqual(("WORKER_FAILED", 1, 4000), (data["error_code"], data["exit_code"], len(data["stdout_tail"])))
+        self.assertNotIn("abcdefghijklmnop", data["stderr_tail"])
+
+    def test_quota_and_auth_are_classified_without_failover_or_attempt_reset(self):
+        base = {"exit_code": 1, "stderr": "", "error_code": None}
+        self.assertEqual("QUOTA_PAUSED", worker.classify({**base, "stdout": "Weekly limit reached"}))
+        self.assertEqual("AUTH_REQUIRED", worker.classify({**base, "stdout": "Error: not logged in"}))
+        self.assertEqual("TIMEOUT", worker.classify({**base, "stdout": "", "error_code": "TIMEOUT"}))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-" + "x" * 30}):
+            with self.assertRaises(FactoryError) as error:
+                worker.environment()
+            self.assertEqual("FORBIDDEN_ROUTE", error.exception.code)
+        engine = Engine(config.settings(save_config(self.root, self.project)))
+        response = engine.handle("factory_plan", {"project_id": "fixture", "objective": "Fix add", "request_id": "q"})
+        quota = AsyncMock(side_effect=FactoryError("QUOTA_PAUSED", "Subscription limit reached"))
+        with patch("opsctl.worker.execute", new=quota):
+            asyncio.run(engine.execute(engine.store.claim("test", 30, {"fixture": 2})))
+        paused = engine.store.job(response["job_id"])
+        self.assertEqual(("QUOTA_PAUSED", 1), (paused["status"], paused["attempts"]))
+        self.assertEqual(1, quota.await_count)  # No silent retry or provider switch.
+        resumed = engine.handle("factory_resume", {"job_id": response["job_id"], "expected_version": paused["version"],
+                                                   "idempotency_key": "after-reset"})
+        self.assertEqual("QUEUED", resumed["status"])
+        self.assertEqual(1, engine.store.job(response["job_id"])["attempts"])
 
     def test_artifact_checksum_and_redaction(self):
         job = self.enqueue()

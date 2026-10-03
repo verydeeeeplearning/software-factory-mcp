@@ -57,6 +57,27 @@ def changed_paths(worktree: Path, base_sha: str, result_sha: str) -> list[str]:
     return [p for p in raw.split("\x00") if p]
 
 
+def diff(worktree: Path, base_sha: str, result_sha: str, max_bytes: int = 200_000) -> dict:
+    text = git(worktree, "diff", "--no-ext-diff", "--no-textconv", base_sha, result_sha, "--")
+    data = text.encode("utf-8")
+    return {"patch": data[:max_bytes].decode("utf-8", errors="ignore"), "truncated": len(data) > max_bytes}
+
+
+def overlay_tests(repo: Path, tree: Path, base_sha: str, result_sha: str, patterns: list[str]) -> list[str]:
+    """Check out base in a second worktree and apply only the result's added/modified test files."""
+    if not (SHA.fullmatch(base_sha) and SHA.fullmatch(result_sha)):
+        raise FactoryError("INVALID_INPUT", "Invalid reproduction commit")
+    if not tree.exists():
+        git(repo, "worktree", "add", "--detach", str(tree), base_sha)
+    git(tree, "checkout", "--force", "--detach", base_sha)
+    raw = git(tree, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--diff-filter=AMR",
+              base_sha, result_sha, "--")
+    paths = [p for p in raw.split("\x00") if p and matches(p, patterns)]
+    if paths:
+        git(tree, "checkout", result_sha, "--", *paths)
+    return paths
+
+
 def validate_paths(paths: list[str], allowed: list[str], forbidden: list[str]) -> None:
     for path in paths:
         if (".." in path.split("/") or path.startswith("/") or "\\" in path or "\x00" in path

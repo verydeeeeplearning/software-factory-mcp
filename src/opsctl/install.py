@@ -1,14 +1,20 @@
+import hashlib
+import json
 import os
 import plistlib
 import re
+import sqlite3
 import stat
+import time
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 import yaml
 
+from opsctl import __version__, state
 from opsctl.errors import FactoryError
-from opsctl.ipc import address, key_path
+from opsctl.ipc import EngineLock, address, key_path
 from opsctl.models import ClientSettings, Settings
 
 
@@ -190,3 +196,151 @@ def mcp_entry(executable: Path, config: Path) -> dict:
             "timeout": 30, "tools": {"include": [
                 "factory_doctor", "factory_plan", "factory_start", "factory_status",
                 "factory_evidence", "factory_cancel", "factory_resume"]}}
+
+
+RECORD = "installation.json"
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _record(state_dir: Path) -> dict | None:
+    path = state_dir / RECORD
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() and not path.is_symlink() else None
+
+
+def _save_record(state_dir: Path, record: dict) -> None:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    temporary = state_dir / f"{RECORD}.{uuid4().hex}.tmp"
+    temporary.write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8")
+    temporary.replace(state_dir / RECORD)
+
+
+def _update_record(state_dir: Path, changes: dict) -> None:
+    _save_record(state_dir, {**(_record(state_dir) or {}), **changes})
+
+
+def _schema(database: Path) -> int | None:
+    if not database.is_file():
+        return None
+    with closing(sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)) as db:
+        return db.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _engine_stopped(state_dir: Path) -> bool:
+    if not (state_dir / "engine.lock").exists():
+        return True
+    try:
+        with EngineLock(state_dir / "engine.lock"):
+            return True
+    except FactoryError as exc:
+        if exc.code != "ENGINE_ALREADY_RUNNING":
+            raise
+        return False
+
+
+def install(config_file: Path, profile: Path, executable: Path, client_file: Path, *, service: dict | None = None) -> dict:
+    """Idempotent: re-running with the same inputs reports existing registrations without rewriting them."""
+    from opsctl.config import settings
+    config = settings(config_file)
+    hermes = register_hermes(config_file, profile, executable, client_file)
+    service_result, service_file = None, None
+    if service:
+        arguments = dict(service)
+        service_file = Path(arguments.pop("destination"))
+        service_result = write_macos_plist(service_file, **arguments)
+    record = {"status": "INSTALLED", "package_version": __version__, "package_schema": state.SCHEMA_VERSION,
+              "installed_at": time.time(), "hermes_profile": str(profile.resolve()),
+              "mcp_executable": str(executable.resolve()), "client_config": str(client_file.resolve()),
+              "service_file": str(service_file.resolve()) if service_file else None,
+              "service_sha256": _sha256(service_file) if service_file else None}
+    _save_record(config.state_dir, record)
+    return {"status": "INSTALLED", "hermes": hermes, "service": service_result, "engine_state_preserved": True,
+            "next_action": "Load the prepared service as the engine user, then run opsctl doctor"}
+
+
+def uninstall(config_file: Path, profile: Path, executable: Path, client_file: Path) -> dict:
+    """Remove only what install created; database, artifacts, backups and Git results stay in place."""
+    from opsctl.config import settings
+    config = settings(config_file)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    with EngineLock(config.state_dir / "engine.lock"):
+        hermes = unregister_hermes(config_file, profile, executable, client_file)
+        record = _record(config.state_dir) or {}
+        service = None
+        if record.get("service_file"):
+            path = Path(record["service_file"])
+            if not path.exists():
+                service = {"status": "ALREADY_REMOVED"}
+            elif path.is_symlink() or _sha256(path) != record.get("service_sha256"):
+                service = {"status": "PRESERVED_CHANGED", "path": str(path)}
+            else:
+                path.unlink()
+                service = {"status": "REMOVED", "path": str(path)}
+        _save_record(config.state_dir, {**record, "status": "REMOVED", "removed_at": time.time()})
+    return {"status": "REMOVED", "hermes": hermes, "service": service, "state_preserved": True,
+            "preserved": ["state.db", "artifacts", "workspaces", "backups", "client configuration"],
+            "next_action": "Unload any loaded launchd job; delete preserved state only by a separate explicit decision"}
+
+
+def installation_status(config_file: Path) -> dict:
+    """Operator-side diagnosis when the engine does not answer IPC: stopped, removed or never installed."""
+    from opsctl.config import settings
+    config = settings(config_file)
+    record = _record(config.state_dir)
+    database = config.state_dir / "state.db"
+    if not _engine_stopped(config.state_dir):
+        status = "ENGINE_RUNNING_OR_UNRESPONSIVE"
+    elif record is None:
+        status = "NOT_INSTALLED"
+    else:
+        status = "REMOVED" if record["status"] == "REMOVED" else "ENGINE_STOPPED"
+    return {"status": status, "state_preserved": database.is_file(), "database_schema": _schema(database),
+            "package_schema": state.SCHEMA_VERSION, "package_version": __version__, "record": record}
+
+
+def upgrade(config_file: Path, *, backup_key_file: Path | None = None, backup_dir: Path | None = None) -> dict:
+    """Back up, migrate, and restore the exact pre-migration snapshot if any migration step fails."""
+    from opsctl import recovery
+    from opsctl.config import settings
+    config = settings(config_file)
+    key = backup_key_file or config.backup_key_file
+    directory = backup_dir or config.backup_dir
+    database = config.state_dir / "state.db"
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    with EngineLock(config.state_dir / "engine.lock"):
+        current = _schema(database)
+        if current is None:
+            raise FactoryError("NOT_FOUND", "No engine database exists to upgrade")
+        if current > state.SCHEMA_VERSION:
+            raise FactoryError("SCHEMA_MISMATCH", "Database is newer than this package; restore its pre-migration "
+                               "snapshot with the package that created it instead of downgrading")
+        if current == state.SCHEMA_VERSION:
+            return {"status": "ALREADY_CURRENT", "schema": current, "package_version": __version__}
+        backup = None
+        if key:
+            if directory is None:
+                raise FactoryError("INVALID_INPUT", "A backup directory is required with the backup key")
+            backup = recovery.create_backup(database, config.state_dir,
+                directory / f"pre-upgrade-v{current}-{uuid4().hex}.sfmcp", key)
+        snapshot = database.with_name(database.name + f".before-v{current + 1}")
+        if snapshot.exists():
+            snapshot.replace(snapshot.with_name(f"{snapshot.name}.{int(time.time())}-{uuid4().hex[:8]}"))
+        with closing(sqlite3.connect(database, timeout=5)) as source, closing(sqlite3.connect(snapshot)) as target:
+            source.backup(target)
+        try:
+            state.Store(database)
+        except Exception as exc:
+            with closing(sqlite3.connect(snapshot)) as source, closing(sqlite3.connect(database, timeout=5)) as target:
+                source.backup(target)
+            failure = {"status": "FAILED", "error_code": getattr(exc, "code", "MIGRATION_FAILED"),
+                       "from_schema": current, "rolled_back": _schema(database) == current,
+                       "backup": backup, "snapshot": str(snapshot)}
+            _update_record(config.state_dir, {"last_upgrade": failure})
+            return failure
+        result = {"status": "UPGRADED", "from_schema": current, "to_schema": _schema(database),
+                  "package_version": __version__, "backup": backup, "snapshot": str(snapshot), "upgraded_at": time.time()}
+        _update_record(config.state_dir, {"package_version": __version__, "package_schema": state.SCHEMA_VERSION,
+                                          "last_upgrade": result})
+        return result

@@ -17,7 +17,7 @@ from uuid import uuid4
 from pydantic import Field, model_validator
 
 from opsctl.errors import FactoryError
-from opsctl.models import StrictModel, WorkerProfile, PlanResult
+from opsctl.models import PlanResult, StrictModel, WorkerProfile
 
 
 class Request(StrictModel):
@@ -28,7 +28,7 @@ class Request(StrictModel):
     argv: list[str] = Field(default_factory=list)
     profile: WorkerProfile | None = None
     prompt: str = Field(default="", max_length=1_000_000)
-    output_model: Literal["PlanResult", "ImplementationResult"] = "ImplementationResult"
+    output_model: Literal["PlanResult", "ImplementationResult", "ReviewResult"] = "ImplementationResult"
     planning: bool = False
 
     @model_validator(mode="after")
@@ -51,9 +51,10 @@ def fingerprint(pid: int) -> str | None:
         raise FactoryError("PROCESS_IDENTITY_UNAVAILABLE", "Invalid process identity")
     try:
         if os.name == "nt":
+            from ctypes import wintypes
+
             import win32api
             import win32process
-            from ctypes import wintypes
             try:
                 handle = win32api.OpenProcess(0x1000, False, pid)
             except Exception as exc:
@@ -248,7 +249,12 @@ async def cancel(run_dir: Path) -> bool:
 
 
 async def run(file: Path):
-    from opsctl.worker import ImplementationResult, execute_direct, run_command
+    from opsctl.worker import (
+        ImplementationResult,
+        ReviewResult,
+        execute_direct,
+        run_command,
+    )
     request = Request.model_validate(read(file, 2_000_000))
     folder = file.parent
     if folder != directory(request.cwd, folder.name, request.run_dir).resolve():
@@ -264,7 +270,7 @@ async def run(file: Path):
         if request.kind == "command":
             result = await run_command(request.argv, request.cwd, request.timeout, cancelled, on_start=started)
         else:
-            model = PlanResult if request.output_model == "PlanResult" else ImplementationResult
+            model = {"PlanResult": PlanResult, "ReviewResult": ReviewResult}.get(request.output_model, ImplementationResult)
             value, logs = await execute_direct(request.profile, request.cwd, request.prompt, model,
                                                cancelled, started, planning=request.planning)
             result = {"value": value.model_dump(mode="json"), "logs": logs}

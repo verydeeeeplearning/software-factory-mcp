@@ -8,13 +8,14 @@ import socket
 import stat
 import struct
 import threading
+import time
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Client, Listener
 from pathlib import Path
 from typing import Callable
 
 from opsctl.errors import FactoryError
-from opsctl.models import ClientSettings, INPUTS, Settings
+from opsctl.models import INPUTS, OPERATOR_INPUTS, ClientSettings, Settings
 
 MAX_MESSAGE = 65536
 
@@ -84,7 +85,7 @@ def call(config: Settings | ClientSettings, method: str, arguments: dict, timeou
 
 
 class IPCServer:
-    def __init__(self, config: Settings, handler: Callable[[str, dict], dict]):
+    def __init__(self, config: Settings, handler: Callable[[str, dict, dict], dict]):
         self.config, self.handler = config, handler
         self.stop = threading.Event()
         self.endpoint, self.family = address(config)
@@ -136,7 +137,8 @@ class IPCServer:
                 uid = None
                 if self.family == "AF_UNIX":
                     uid = peer_uid(conn.fileno())
-                    if uid not in {os.geteuid(), *self.config.allowed_peer_uids}:
+                    bound = {u for p in self.config.principals for u in p.peer_uids}
+                    if uid not in {os.geteuid(), *self.config.allowed_peer_uids, *bound}:
                         raise FactoryError("NOT_AUTHORIZED", "IPC peer UID is not allowed")
                 if not conn.poll(5):
                     return
@@ -145,9 +147,13 @@ class IPCServer:
                         or type(request["version"]) is not int or request["version"] != 1
                         or not isinstance(request["method"], str) or not isinstance(request["arguments"], dict)):
                     raise FactoryError("INVALID_INPUT", "Invalid IPC envelope")
-                if uid is not None and request["method"] not in INPUTS and uid != os.geteuid():
+                owner = uid is None or uid == os.geteuid()  # Pipe clients hold the engine's development key.
+                if (not owner and request["method"] not in INPUTS and request["method"] not in OPERATOR_INPUTS
+                        and request["method"] != "operator_pause"):
                     raise FactoryError("NOT_AUTHORIZED", "Operator controls require the engine's OS identity")
-                response = self.handler(request["method"], request["arguments"])
+                # The engine maps this OS-verified caller to a principal; arguments never name one.
+                response = self.handler(request["method"], request["arguments"],
+                                        {"engine_owner": True} if owner else {"uid": uid})
             except FactoryError as exc:
                 response = exc.result()
             except (OSError, ValueError, TypeError):
@@ -166,6 +172,12 @@ class IPCServer:
         self.stop.set()
         if self.listener:
             self.listener.close()
+        # Let in-flight requests (for example the stop request itself) send their responses before exit.
+        deadline, held = time.monotonic() + 5, 0
+        while held < 16 and self.slots.acquire(timeout=max(0, deadline - time.monotonic())):
+            held += 1
+        for _ in range(held):
+            self.slots.release()
 
 
 class EngineLock:

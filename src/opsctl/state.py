@@ -4,12 +4,18 @@ import time
 from contextlib import closing, contextmanager
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from opsctl.config import digest
 from opsctl.errors import FactoryError
-from opsctl.models import PlanResult, Project, TERMINAL
+from opsctl.models import TERMINAL, PlanResult, Project
+from opsctl.policy import conflicts
+
+MIGRATIONS = ("001_initial.sql", "002_runtime_control.sql", "003_shared_records.sql",
+              "004_notifications.sql", "005_council_and_scopes.sql", "006_releases.sql",
+              "007_incidents.sql", "008_evaluation.sql")
+SCHEMA_VERSION = len(MIGRATIONS)
 
 TRANSITIONS = {
     "QUEUED": {"RUNNING", "CANCELLED", "BLOCKED", "FAILED"},
@@ -58,9 +64,9 @@ class Store:
                         raise FactoryError("DATABASE_BUSY", "Database startup is busy", retryable=True) from exc
                     time.sleep(0.05)
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3):
+            if not 0 <= version <= SCHEMA_VERSION:
                 raise FactoryError("SCHEMA_MISMATCH", "Database requires a different package version")
-            for target, name in ((1, "001_initial.sql"), (2, "002_runtime_control.sql"), (3, "003_shared_records.sql")):
+            for target, name in enumerate(MIGRATIONS, start=1):
                 version = db.execute("PRAGMA user_version").fetchone()[0]
                 if version >= target:
                     continue
@@ -216,6 +222,18 @@ class Store:
                 raise FactoryError("NOT_FOUND", "Plan was not found")
             return row_data(row)
 
+    def plan_job(self, plan_id: str) -> dict | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT * FROM jobs WHERE kind='plan' AND json_extract(result_json,'$.plan_result.plan_id')=?",
+                             (plan_id,)).fetchone()
+            return row_data(row) if row else None
+
+    def implementation(self, plan_id: str, version: int) -> dict | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT * FROM jobs WHERE plan_id=? AND plan_version=? AND kind='implement'",
+                             (plan_id, version)).fetchone()
+            return row_data(row) if row else None
+
     def has_implementation(self, plan_id: str, version: int) -> bool:
         with closing(self.connect()) as db:
             return db.execute("SELECT 1 FROM jobs WHERE plan_id=? AND plan_version=? AND kind='implement'",
@@ -229,36 +247,49 @@ class Store:
                 or lease is None or lease[0] <= time.time() or lease[1] is not None):
             raise FactoryError("STALE_LEASE", "Run no longer owns this job")
 
-    def claim(self, owner: str, lease_seconds: float, max_attempts: dict[str, int]) -> dict | None:
+    def claim(self, owner: str, lease_seconds: float, max_attempts: dict[str, int],
+              scope: Callable[[dict, dict | None], list[dict]] | None = None) -> dict | None:
+        """Claim the oldest runnable Job whose lock scope does not conflict with any open Run."""
         now = time.time()
         with self.transaction() as db:
             if json.loads(db.execute("SELECT value_json FROM runtime_control WHERE key='dispatch_paused'").fetchone()[0]):
                 return None
-            row = db.execute(
+            # dispatch() only claims after every unowned open Run is confirmed stopped, so locks come from
+            # Runs of Jobs that are still executing; a stopped Run of a BLOCKED/QUEUED Job holds nothing.
+            held = [(row[0], json.loads(row[1])) for row in db.execute(
+                "SELECT r.job_id,r.scope_json FROM runs r JOIN jobs j USING(job_id) WHERE r.ended_at IS NULL "
+                "AND j.status IN ('RUNNING','VERIFYING','CANCEL_REQUESTED')")]
+            # ponytail: the oldest 50 runnable Jobs are considered per claim; widen if queues grow.
+            rows = db.execute(
                 "SELECT * FROM jobs WHERE status='QUEUED' OR (status='RETRY_WAIT' AND retry_after<=?) "
-                "ORDER BY created_at LIMIT 1", (now,),
-            ).fetchone()
-            if row is None:
-                return None
-            job = row_data(row)
-            task, attempts = self._next_task(db, job)
-            if attempts >= max_attempts.get(job["project_id"], 2):
-                self._change(db, job, "FAILED", {"error_code": "ATTEMPT_LIMIT"})
-                return None
-            if task:
-                db.execute("UPDATE tasks SET status='RUNNING' WHERE task_id=?", (task["task_id"],))
-            generation = job["generation"] + 1
-            run_id = identifier("RUN")
-            db.execute("UPDATE jobs SET status='RUNNING',version=version+1,attempts=attempts+1,"
-                       "generation=?,updated_at=? WHERE job_id=?", (generation, now, job["job_id"]))
-            db.execute("INSERT INTO runs(run_id,job_id,task_id,attempt,generation,owner,lease_until,started_at) "
-                       "VALUES(?,?,?,?,?,?,?,?)",
-                       (run_id, job["job_id"], task["task_id"] if task else None,
-                        attempts + 1, generation, owner, now + lease_seconds, now))
-            result = self._job(db, job["job_id"])
-            result.update(run_id=run_id, task=task)
-            self._event(db, result, "RUNNING", {"run_id": run_id})
-            return result
+                "ORDER BY created_at LIMIT 50", (now,),
+            ).fetchall()
+            for row in rows:
+                job = row_data(row)
+                task, attempts = self._next_task(db, job)
+                if attempts >= max_attempts.get(job["project_id"], 2):
+                    self._change(db, job, "FAILED", {"error_code": "ATTEMPT_LIMIT"})
+                    continue
+                wanted = scope(job, task) if scope else []
+                if any(owner_job != job["job_id"] and conflicts(wanted, other) for owner_job, other in held):
+                    continue
+                db.execute("UPDATE runs SET ended_at=?,result_json=? WHERE job_id=? AND ended_at IS NULL",
+                           (now, encode({"error_code": "SUPERSEDED"}), job["job_id"]))
+                if task:
+                    db.execute("UPDATE tasks SET status='RUNNING' WHERE task_id=?", (task["task_id"],))
+                generation = job["generation"] + 1
+                run_id = identifier("RUN")
+                db.execute("UPDATE jobs SET status='RUNNING',version=version+1,attempts=attempts+1,"
+                           "generation=?,updated_at=? WHERE job_id=?", (generation, now, job["job_id"]))
+                db.execute("INSERT INTO runs(run_id,job_id,task_id,attempt,generation,owner,lease_until,started_at,"
+                           "scope_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                           (run_id, job["job_id"], task["task_id"] if task else None,
+                            attempts + 1, generation, owner, now + lease_seconds, now, encode(wanted)))
+                result = self._job(db, job["job_id"])
+                result.update(run_id=run_id, task=task)
+                self._event(db, result, "RUNNING", {"run_id": run_id})
+                return result
+            return None
 
     @staticmethod
     def _next_task(db: sqlite3.Connection, job: dict) -> tuple[dict | None, int]:
@@ -392,11 +423,73 @@ class Store:
                         payload_digest, job_id, "DONE", now, now))
             return result
 
-    def events(self, project_id: str, principal: str, cursor: int, limit: int = 20) -> list[dict]:
+    def events(self, project_id: str, principal: str | None, cursor: int, limit: int = 20) -> list[dict]:
+        """Project events after a cursor; ``principal=None`` returns every authorized reader's view."""
         with closing(self.connect()) as db:
             return [row_data(x) for x in db.execute(
-                "SELECT * FROM outbox WHERE project_id=? AND principal=? AND event_id>? ORDER BY event_id LIMIT ?",
-                (project_id, principal, cursor, limit))]
+                "SELECT * FROM outbox WHERE project_id=? AND (? IS NULL OR principal=?) AND event_id>? "
+                "ORDER BY event_id LIMIT ?", (project_id, principal, principal, cursor, limit))]
+
+    def sync_recipient(self, recipient_id: str, config_digest: str) -> None:
+        # A newly registered recipient starts after existing history; it never replays old events.
+        with self.transaction() as db:
+            start = db.execute("SELECT COALESCE(MAX(event_id),0) FROM outbox").fetchone()[0]
+            db.execute("INSERT INTO notification_recipients VALUES(?,?,?,?) ON CONFLICT(recipient_id) "
+                       "DO UPDATE SET config_digest=excluded.config_digest,start_event_id=excluded.start_event_id "
+                       "WHERE notification_recipients.config_digest!=excluded.config_digest",
+                       (recipient_id, config_digest, start, time.time()))
+
+    def due_deliveries(self, recipient_id: str, principal: str, project_ids: list[str],
+                       kinds: list[str], limit: int = 20) -> list[dict]:
+        marks = ",".join("?" * len(project_ids))
+        kind_marks = ",".join("?" * len(kinds))
+        with closing(self.connect()) as db:
+            start = db.execute("SELECT start_event_id FROM notification_recipients WHERE recipient_id=?",
+                               (recipient_id,)).fetchone()
+            if start is None:
+                return []
+            return [row_data(x) for x in db.execute(
+                "SELECT o.*,COALESCE(d.attempts,0) AS delivery_attempts FROM outbox o LEFT JOIN deliveries d "
+                "ON d.event_id=o.event_id AND d.recipient_id=? WHERE o.event_id>? AND o.principal=? "
+                f"AND o.project_id IN ({marks}) AND o.kind IN ({kind_marks}) "
+                "AND (d.status IS NULL OR (d.status='RETRY' AND d.next_attempt_at<=?)) ORDER BY o.event_id LIMIT ?",
+                (recipient_id, start[0], principal, *project_ids, *kinds, time.time(), limit))]
+
+    def record_delivery(self, event_id: int, recipient_id: str, error_code: str | None,
+                        *, permanent: bool, max_attempts: int) -> None:
+        now = time.time()
+        with self.transaction() as db:
+            row = db.execute("SELECT attempts,status FROM deliveries WHERE event_id=? AND recipient_id=?",
+                             (event_id, recipient_id)).fetchone()
+            if row and row["status"] in {"DELIVERED", "FAILED"}:
+                return
+            attempts = (row["attempts"] if row else 0) + 1
+            status = ("DELIVERED" if error_code is None else
+                      "FAILED" if permanent or attempts >= max_attempts else "RETRY")
+            db.execute("INSERT INTO deliveries VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id,recipient_id) DO UPDATE "
+                       "SET status=excluded.status,attempts=excluded.attempts,next_attempt_at=excluded.next_attempt_at,"
+                       "delivered_at=excluded.delivered_at,error_code=excluded.error_code",
+                       (event_id, recipient_id, status, attempts, now + min(3600, 30 * 2 ** (attempts - 1)),
+                        now if status == "DELIVERED" else None, error_code))
+            db.execute("UPDATE outbox SET attempts=attempts+1,delivered_at=COALESCE(delivered_at,?) WHERE event_id=?",
+                       (now if status == "DELIVERED" else None, event_id))
+
+    def deliveries(self, event_ids: list[int]) -> dict[int, list[dict]]:
+        result: dict[int, list[dict]] = {}
+        with closing(self.connect()) as db:
+            for start in range(0, len(event_ids), 500):
+                chunk = event_ids[start:start + 500]
+                for row in db.execute(f"SELECT event_id,recipient_id,status,attempts FROM deliveries WHERE event_id IN "
+                                      f"({','.join('?' * len(chunk))}) ORDER BY recipient_id", chunk):
+                    result.setdefault(row["event_id"], []).append(
+                        {"recipient_id": row["recipient_id"], "status": row["status"], "attempts": row["attempts"]})
+        return result
+
+    def delivery_health(self, recipient_id: str) -> dict:
+        with closing(self.connect()) as db:
+            counts = dict(db.execute("SELECT status,COUNT(*) FROM deliveries WHERE recipient_id=? GROUP BY status",
+                                     (recipient_id,)).fetchall())
+        return {"delivered": counts.get("DELIVERED", 0), "pending": counts.get("RETRY", 0), "failed": counts.get("FAILED", 0)}
 
     def artifact(self, job_id: str, relative_path: str, checksum: str, size: int,
                  kind: str, run_id: str | None = None) -> str:
@@ -461,12 +554,24 @@ class Store:
             return dict(row) if row else None
 
     def record_approvals(self, plan: dict, approvals: list[dict]) -> None:
+        """Replace the plan's observed decisions with the latest authenticated observation."""
         with self.transaction() as db:
             db.execute("DELETE FROM approvals WHERE plan_id=? AND plan_version=?", (plan["plan_id"], plan["version"]))
+            now = time.time()
             for approval in approvals:
-                db.execute("INSERT INTO approvals VALUES(?,?,?,?,?,?,?,?,?)", (
+                db.execute("INSERT INTO approvals(approval_id,plan_id,plan_version,actor_id,role,payload_digest,"
+                           "expires_at,source_ref,created_at,decision,decided_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
                     identifier("APPROVAL"), plan["plan_id"], plan["version"], str(approval["actor_id"]),
-                    "plan-operator", plan["payload_digest"], approval["expires_at"], approval["source_ref"], time.time()))
+                    "plan-operator", plan["payload_digest"], approval["expires_at"], approval["source_ref"], now,
+                    approval.get("decision", "approve"), approval.get("decided_at", now)))
+
+    def plan_decisions(self, plan: dict) -> list[dict]:
+        """Decisions from an observation in the last minute, bound to the plan's exact digest."""
+        with closing(self.connect()) as db:
+            return [{"actor_id": int(row["actor_id"]), "decision": row["decision"], "decided_at": row["decided_at"],
+                     "expires_at": row["expires_at"]} for row in db.execute(
+                "SELECT * FROM approvals WHERE plan_id=? AND plan_version=? AND payload_digest=? AND created_at>?",
+                (plan["plan_id"], plan["version"], plan["payload_digest"], time.time() - 60))]
 
     def shared_plans(self) -> list[dict]:
         with closing(self.connect()) as db:
@@ -478,7 +583,7 @@ class Store:
 
     def plan_approved(self, plan: dict) -> bool:
         with closing(self.connect()) as db:
-            return db.execute("SELECT 1 FROM approvals WHERE plan_id=? AND plan_version=? "
+            return db.execute("SELECT 1 FROM approvals WHERE plan_id=? AND plan_version=? AND decision='approve' "
                 "AND payload_digest=? AND expires_at>? AND created_at>? LIMIT 1",
                 (plan["plan_id"], plan["version"], plan["payload_digest"], time.time(), time.time() - 60)).fetchone() is not None
 

@@ -66,6 +66,19 @@ def main(argv=None) -> None:
         command.add_argument("--mcp-executable", type=Path,
                              default=Path(sys.executable).parent / ("factory-mcp.exe" if os.name == "nt" else "factory-mcp"))
         command.add_argument("--client-config", type=Path)
+    for name in ("install", "uninstall"):
+        command = commands.add_parser(name)
+        command.add_argument("--profile", type=Path, required=True)
+        command.add_argument("--mcp-executable", type=Path,
+                             default=Path(sys.executable).parent / ("factory-mcp.exe" if os.name == "nt" else "factory-mcp"))
+        command.add_argument("--client-config", type=Path)
+        if name == "install":
+            for option in ("service-file", "engine-executable", "service-settings", "service-state", "user", "group", "home"):
+                command.add_argument("--" + option)
+    upgraded = commands.add_parser("upgrade")
+    upgraded.add_argument("--key-file", type=Path)
+    upgraded.add_argument("--backup-dir", type=Path)
+    commands.add_parser("installation")
     service = commands.add_parser("macos-plist")
     service.add_argument("destination", type=Path)
     service.add_argument("--executable", required=True)
@@ -99,6 +112,26 @@ def main(argv=None) -> None:
             action = register_hermes if args.command == "hermes-register" else unregister_hermes
             result = action(args.config, args.profile, args.mcp_executable,
                             args.client_config or args.config.with_name("client.yaml"))
+        elif args.command in {"install", "uninstall"}:
+            from opsctl import install
+            client_file = args.client_config or args.config.with_name("client.yaml")
+            if args.command == "uninstall":
+                result = install.uninstall(args.config, args.profile, args.mcp_executable, client_file)
+            else:
+                service = None
+                if args.service_file:
+                    service = dict(destination=Path(args.service_file), executable=args.engine_executable,
+                                   config_file=args.service_settings, state_dir=args.service_state,
+                                   engine_user=args.user, engine_group=args.group, engine_home=args.home)
+                    if any(value is None for value in service.values()):
+                        raise FactoryError("INVALID_INPUT", "Service installation requires every service option")
+                result = install.install(args.config, args.profile, args.mcp_executable, client_file, service=service)
+        elif args.command == "upgrade":
+            from opsctl.install import upgrade
+            result = upgrade(args.config, backup_key_file=args.key_file, backup_dir=args.backup_dir)
+        elif args.command == "installation":
+            from opsctl.install import installation_status
+            result = installation_status(args.config)
         elif args.command == "macos-plist":
             from opsctl.install import write_macos_plist
             result = write_macos_plist(args.destination, executable=args.executable, config_file=args.settings,
@@ -110,7 +143,14 @@ def main(argv=None) -> None:
                 Engine(config).run()
                 return
             if args.command == "doctor":
-                result = call(config, "factory_doctor", {"project_id": args.project})
+                try:
+                    result = call(config, "factory_doctor", {"project_id": args.project})
+                except FactoryError as exc:
+                    if exc.code != "ENGINE_UNAVAILABLE" or not hasattr(config, "state_dir"):
+                        raise
+                    from opsctl.install import installation_status
+                    # Operators can still distinguish a stopped engine from a removed installation.
+                    result = {**exc.result(), "installation": installation_status(args.config)}
             elif args.command == "backup":
                 from opsctl.recovery import create_backup
                 from opsctl.state import Store

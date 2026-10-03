@@ -9,6 +9,22 @@ Date: 2026-10-03 (Asia/Seoul). Work continues at the user's request. The full ap
 - Continue independent implementation while final environment integration remains pending.
 - Latest instruction: continue implementation from the saved checkpoint.
 
+## Latest session (2026-10-03): PF-21, PF-22, M3–M6 source and local acceptance
+
+- PF-21 notifications: operator-registered recipients only, bound to one principal and readable projects, delivered through the existing `hermes send` (no new gateway). Per-recipient delivery records with backoff, permanent failure on usage errors, no history replay for new recipients, and status-cursor fallback. Delivery never changes or reruns a Job. A real message has not been sent; it needs an operator-approved target.
+- PF-22 lifecycle: `opsctl install|uninstall|upgrade|installation`. Install is idempotent and records `installation.json`; uninstall removes only the owned Hermes entry and an unchanged service file and preserves all state; upgrade refuses a running engine or a newer database, writes an encrypted pre-upgrade archive plus a local snapshot, and restores that snapshot when a migration fails. `opsctl doctor` falls back to stopped/removed/not-installed diagnosis. Backups now keep the original schema instead of migrating the snapshot.
+- Real local upgrade: the engine (PID 29628) was stopped through IPC and exited; the actual state was upgraded from schema 3 to 8 with every table count preserved, and the pre-upgrade archive restored to an empty directory with identical counts. Evidence: `.factory/upgrade-local-acceptance.json`.
+- M3: Unix peer UIDs and GitHub numeric IDs map to principals and roles in settings; tool arguments never name a caller. Separate read/operate rights, re-authorization of the requesting principal at execution, emergency pause for designated principals, operator-only stop/unpause. Council quorum (distinct people per role slot, latest own decision, rejection veto, decision and policy expiry). `worker_slots` (1–4) with recorded per-Run lock scopes for paths, shared contracts and exclusive verification commands. A read-only cross-provider reviewer recorded in evidence and the PR body.
+- M4: ADR `docs/decisions/release-gate.md`. Releases are separate records bound to SHA, artifact, workflow and policy digests; release-Issue approvals with Council matching; production needs two roles; intent recorded before `workflow_dispatch`; runs from another workflow/ref and unknown deployments quarantine as `BYPASS_DETECTED`; health observation with one pre-authorized rollback to the previous successful Release. Every environment ships disabled; doctor reports `production_deployment_enabled`.
+- M5: Incident intake refuses credential material, redacts customer identifiers, fingerprints error lines and deduplicates; failed required CI creates Incidents automatically. Triage creates a regression-first plan; final verification applies only the new tests to the base commit and requires the regression command to fail there (`REPRODUCTION_NOT_CONFIRMED` / `REGRESSION_TEST_MISSING` otherwise). No automatic merge.
+- M6: Feedback records linked to Job and worker policy version without raw traces; immutable policy candidates; holdout replay of active versus candidate in one supervised evaluation Run; operator-only canary start; automatic rollback on a worse canary; activation only by a second operator action; ROI report (success, rework, review minutes, regression escapes, measured worker time).
+- Live coding: the Claude adapter completed a real edit on a synthetic repository; the controller commit, scope check, secret scan and independent test passed (`.factory/live-coding-claude.json`). Codex 0.157.1 still rejects its own patch (`patch rejected: writing outside of the project; rejected by user approval settings`); native-path and explicit-sandbox experiments did not help and were reverted (`.factory/live-coding-diagnosis.json`). Failed CLI runs now leave a redacted `worker-diagnostic.json` in the Run folder.
+- Engine restarted on the new code (launcher 56144 / engine 28540), then stopped through IPC and restarted after the review fixes: launcher PID 40456, engine PID 24620, owner `e4c3b0d0…`; Hermes again discovered seven tools. Existing Hermes discovered seven tools and its doctor/status answer matched independent IPC (`.factory/hermes-m3m6-smoke.json`). The Hermes profile was not modified in this session. Revalidate handles before reuse.
+- Acceptance record per scenario: `docs/runbooks/acceptance.md`. New runbooks: notifications, install/upgrade/uninstall, council and parallel work, release, incidents and evaluation.
+- Wheel build contains migrations 001–008 and the new modules.
+- An independent code review of the new work reported 13 findings. Fixed with regression tests: a resumed Job blocked by its own stale Run's locks; unthrottled release polling; reconnected leases delayed by slow observers; pre-M3 `allowed_peer_uids` clients refused; Council Jobs not resumable after 60 seconds; possible second dispatch after a restore; an observer exception stopping the engine loop; false idempotency conflicts after a policy change; a late workflow run after `DISPATCH_UNCONFIRMED` (now quarantined until `release_resolve`); evaluation replay/canary races; recipient changes replaying history; incident reference URLs keeping query strings. Health checks now need two consecutive failures. Documented, not changed: any non-zero base exit counts as reproduction.
+- Latest complete suite: 94 tests, 93 passed and 1 Unix-only skip.
+
 ## Resumed progress
 
 - Implemented hourly encrypted snapshots in a background task, with a persisted schedule/health record and seven-day retention of recorded, unchanged archives. The scheduler requires a separately registered existing key; failed backups do not prune prior sets.
@@ -80,13 +96,12 @@ Earlier live Hermes smokes called doctor/status and returned engine identities m
 
 ## Remaining implementation
 
-- Finish local live coding acceptance, remaining publication/process crash windows, complete restart/quota scenarios, and actual macOS/container acceptance of supervisor/identity/cleanup behavior.
-- Run actual GitHub App approval, scanner, branch push, Draft PR, and CI acceptance after the testing repository is supplied. Pipeline source wiring and deterministic checks exist; live acceptance does not.
-- Finish install/upgrade/uninstall and macOS/container files and enforcement.
-- Implement M3 identity/Council/conflicts/parallel workers and cross-model review.
-- Implement M4 release approval gates, digest/expiry enforcement, rollback/observation.
-- Implement M5 incident ingest/reproduction/regression-first PR.
-- Implement M6 feedback/holdout/canary/rollback and ROI evidence.
-- Run complete scenario coverage and final actual Mac, GitHub App, repository, deployment, and credential-boundary acceptance.
+- Resolve the Codex 0.157.1 patch-policy rejection or record a decision to use the verified Claude adapter for coding. Claude live coding passed on a synthetic repository only; an engine Job through plan, approval and Draft PR has not run live.
+- Run actual GitHub App approval, scanner, branch push, Draft PR, CI, release-Issue and workflow-dispatch acceptance after the testing repository is supplied. Source wiring and deterministic checks exist; live acceptance does not.
+- macOS/container isolation (S12/S13), launchd install, Unix peer identity, supervisor cleanup and RPO/RTO on the actual Mac. Container worker mode remains refused until accepted.
+- Authenticated chat-channel identity from Hermes is not available; multi-user chat approval stays disabled and GitHub approvals are used.
+- Release gate acceptance in the ADR (bypass attempts, federation trust) before any environment is enabled.
+- Send a real notification only after the operator approves a target.
+- Measure S03 p95 enqueue latency and the full S09 crash-point matrix on the target.
 
 No goal completion, production release, existing repository push, account purchase, or customer-data connection has been claimed or performed.

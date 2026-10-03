@@ -1,0 +1,38 @@
+# First-release acceptance record (S01–S20)
+
+Date: 2026-10-03. Environment: Windows 11 development host, Python 3.12.10, package 0.1.0 (schema 8), Hermes v0.21.5 custom profile, Codex CLI 0.157.1, Claude Code 2.1.278. The target Mac mini, GitHub App and test repository have not been connected yet; that acceptance runs last, as the operator directed.
+
+Status meanings: `PASS (dev)` means the behaviour passed on this Windows development host with real processes, real Git and the local Hermes, but has not been accepted on the target Mac. `PASS (tests)` means deterministic tests with explicit test doubles for remote services or models. `BLOCKED` names the missing condition. No scenario is claimed as accepted for production.
+
+| ID | Scenario | Status | Evidence |
+|---|---|---|---|
+| S01 | Install into an existing profile, discover seven tools, doctor | PASS (dev) | `hermes mcp test` discovered 7 tools; Hermes doctor/status matched independent IPC (`.factory/hermes-m3m6-smoke.json`); profile edits preserve other values and comments (`test_install`). Mac launchd install pending. |
+| S02 | Subscription-only route, credential-free preflight | PARTIAL | Claude reports `authMethod=claude.ai`; worker environments refuse API-key variables (`FORBIDDEN_ROUTE`). Hermes provider route was recorded earlier; Mac route pending. |
+| S03 | Durable commit before response; p95 enqueue | PARTIAL | Concurrent enqueue/idempotency tests. The 5-second p95 has not been measured on the target. |
+| S04 | Small bug → plan → fix → Draft PR → CI green | PARTIAL | Real Claude edit with controller commit, scope check, secret scan and independent test passed on a synthetic repository (`.factory/live-coding-claude.json`). Codex edits are rejected by its patch policy (`.factory/live-coding-diagnosis.json`). Draft PR and CI are BLOCKED until the test repository and GitHub App exist. |
+| S05 | Hermes/adapter exit while running | PASS (dev) | Native engine/observer kill tests reconnect the same Run. |
+| S06 | Duplicate starts and PRs | PASS (tests) | Idempotency, one-Job-per-plan and PR marker tests. |
+| S07 | Lost PR creation response | PASS (tests) | Lost push/PR responses reconciled without reposting; live GitHub BLOCKED. |
+| S08 | Cancel in every state | PASS (dev) | Cancel-before-launch, cleanup confirmation and pause tests. Container/port cleanup on the Mac pending. |
+| S09 | Engine crash windows | PARTIAL | Supervisor reconnection, checkpoint resume and publication-ledger tests; the full crash-point matrix on the Mac is pending. |
+| S10 | Stale lease result | PASS (tests) | Expired lease cannot publish; generation fencing. |
+| S11 | Snapshot during writes, restore to empty location | PASS (dev) | Encrypted backup/restore of the real local state; real upgrade 3→8 with a pre-upgrade archive restored to identical counts (`.factory/upgrade-local-acceptance.json`). Off-host RPO/RTO pending. |
+| S12 | Worker access to forbidden resources | BLOCKED | Requires the Mac dedicated account/container; Windows native mode is development-only and reports `platform_isolation_verified=false`. |
+| S13 | Hermes bypassing the engine | BLOCKED | Requires separate OS users on the Mac; Unix peer-UID checks are unit-tested only. |
+| S14 | Forged input, approvals, paths | PASS (tests) | Schema, approval-binding, Council, artifact-path and identity-mapping tests. |
+| S15 | Quota, auth, timeout, no progress, retry exhaustion | PASS (tests) | Classification without failover or attempt reset, timeout/output-flood, retry-exhaustion tests. |
+| S16 | Fake success, forbidden path, history secret, other-SHA CI | PASS (tests) | Evidence, scanner, exact-SHA CI tests. |
+| S17 | Registered recipients, delivery failure, fallback | PASS (tests) | Delivery through a recorded `hermes send` stand-in; a real message is not sent until the operator approves a target. |
+| S18 | Reinstall, conflicts, failed upgrade, uninstall | PASS (dev) | Lifecycle tests including migration rollback; real local upgrade. Mac launchd pending. |
+| S19 | Token expiry and GitHub errors | PASS (tests) | Mocked HTTP 401 refresh, 403/429 classification; live GitHub BLOCKED. |
+| S20 | Unbounded output, partial JSON | PASS (tests) | Real process output-flood and timeout tests. |
+
+## Gates
+
+G0 (accounts and compatibility) is partial: the Hermes and Claude routes work locally, while the Codex patch policy is unresolved. G1 (isolation) and G2 (project permissions) are BLOCKED until the Mac, GitHub App and test repository are connected. G3 cannot pass before S04, S12 and S13 pass on the target. G4 (production) stays closed: every Release environment ships disabled until the evidence in the [release-gate ADR](../decisions/release-gate.md) exists.
+
+## Running the remaining acceptance on the Mac
+
+1. Install with `opsctl install` as described in [install, upgrade and uninstall](install-upgrade-uninstall.md), using a dedicated non-root engine user and a separate Hermes user.
+2. Repeat `scripts/accept_upgrade.py` and `scripts/accept_live_coding.py` on the Mac, then run S12/S13 by attempting the forbidden reads and writes from the worker and Hermes accounts.
+3. Register the test repository and GitHub App, then run S04, S07 and S19 against the real remote and record PR and check-run URLs here.

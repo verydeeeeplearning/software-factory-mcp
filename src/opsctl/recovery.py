@@ -86,7 +86,9 @@ def checksum(path: Path) -> str:
     return hashed.hexdigest()
 
 
-def create_backup(store: Store, state_dir: Path, destination: Path, key_file: Path) -> dict:
+def create_backup(store: Store | Path, state_dir: Path, destination: Path, key_file: Path) -> dict:
+    # Accept a database path so a pre-upgrade snapshot keeps its original, unmigrated schema.
+    database = store.path if isinstance(store, Store) else store
     if destination.exists():
         raise FactoryError("BACKUP_EXISTS", "Backup destination already exists")
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -97,10 +99,11 @@ def create_backup(store: Store, state_dir: Path, destination: Path, key_file: Pa
         staging = Path(temporary)
         db_file = staging / "state.db"
         snapshot_started_at = time.time()
-        store.backup(db_file)
+        with closing(sqlite3.connect(database, timeout=5)) as source, closing(sqlite3.connect(db_file)) as target:
+            source.backup(target)
         snapshot_completed_at = time.time()
-        snapshot = Store(db_file)
-        with closing(snapshot.connect()) as db:
+        with closing(sqlite3.connect(db_file)) as db:
+            db.row_factory = sqlite3.Row
             artifacts = [row_data(r) for r in db.execute("SELECT * FROM artifacts")]
             jobs = [row_data(r) for r in db.execute("SELECT * FROM jobs")]
             incomplete = [dict(r) for r in db.execute("SELECT run_id,job_id,task_id,started_at FROM runs WHERE ended_at IS NULL")]

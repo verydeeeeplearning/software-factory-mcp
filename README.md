@@ -14,10 +14,16 @@ The approved implementation plan is in [.omx/plans/software-factory-mcp-implemen
 - Authenticated encrypted backups containing SQLite snapshots, artifacts, and unpushed commits; restore requires an empty destination.
 - Final checkpoint verification reruns all approved acceptance commands at the publication SHA and rejects tracked-file changes during tests. Publication retries reuse saved passing final evidence.
 - Hermes configuration insertion that preserves other existing values and comments, with a backup and conflict checks.
+- Durable notifications to operator-registered recipients through the existing `hermes send`, with retries and status-cursor fallback.
+- `opsctl install`, `uninstall`, `upgrade` and `installation`: idempotent install records, evidence-preserving removal, and upgrades with an encrypted pre-migration archive and automatic rollback of a failed migration.
+- M3: OS/GitHub identities mapped to principals and roles, read versus operate rights, Council role quorum, multiple worker slots with path/contract/resource locks, and a read-only cross-provider reviewer.
+- M4: Releases separate from Jobs, bound to SHA/artifact/workflow/policy digests, two-role production approval, protected workflow dispatch, bypass detection, observation and one limited rollback. Every environment ships disabled.
+- M5: scrubbed, deduplicated Incidents (including failed required CI) and regression-first fixes that must reproduce on the base commit.
+- M6: feedback records per worker policy version, holdout replay, operator-approved canary with automatic rollback, explicit activation and an ROI report.
 
-This is under active implementation. macOS/container isolation, live PR acceptance, the remaining recovery cases, Council/parallelism, deployment, incidents, and evaluation gates are not claimed complete. Windows development results do not certify production isolation.
+Release, incident and evaluation methods are operator IPC methods (`opsctl call ...`), not additional Hermes tools. macOS/container isolation, live GitHub/PR/release acceptance and Codex live coding are not claimed complete; the Claude adapter has completed a real edit on a synthetic repository only. Windows development results do not certify production isolation.
 
-Work continues at the user's request. The latest checkpoint has 39 passing tests and one Unix-only skip. See [implementation progress](docs/implementation-progress.md) for current runtime handles and remaining acceptance.
+Work continues at the user's request. See [implementation progress](docs/implementation-progress.md) for runtime handles and remaining work, and the [acceptance record](docs/runbooks/acceptance.md) for the status of each first-release scenario.
 
 ## Local development
 
@@ -74,7 +80,7 @@ See [approval and publication operations](docs/runbooks/approval-and-publication
 
 ## Verification
 
-The latest suite ran 46 checks: 45 passed and one Unix-only shutdown test was skipped on Windows. It kills the actual native observer/engine process, reconnects the original coding/verifier Run, and executes a distinct final verification stage. It also covers later-task regressions, checkout mutation, lost remote responses, backup scheduling/retention and paused restore. Remote state and model output in these fixtures are explicit test doubles; live coding/PR acceptance remains unverified.
+The latest suite ran 94 checks: 93 passed and one Unix-only shutdown test was skipped on Windows. It kills the actual native observer/engine process, reconnects the original coding/verifier Run, and executes a distinct final verification stage. It also covers later-task regressions, checkout mutation, lost remote responses, backup scheduling/retention and paused restore. Remote state and model output in these fixtures are explicit test doubles; live coding/PR acceptance remains unverified.
 
 Coding and verification use per-stage controller supervisors with persistent results. [Supervisor and restart operations](docs/runbooks/supervision-and-restart.md) describe receipt validation, lease fencing, and unconfirmed-resource blockers.
 
