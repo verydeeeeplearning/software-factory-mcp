@@ -76,7 +76,7 @@ Every registered project can be targeted by `project_id`. `autonomy` records how
 opsctl --config "$HOME/.software-factory/settings.yaml" register "$HOME/.software-factory/my-app.yaml"
 ```
 
-Without a `github` section, a verified result stays as a local checkpoint and the Job ends `SUCCEEDED` with `review_evidence`. Plan Issues, GitHub approvals and Draft PRs need a GitHub App; see [approval and publication operations](docs/runbooks/approval-and-publication.md).
+Without a `github` section, a verified result stays as a local checkpoint and the Job ends `SUCCEEDED` with `review_evidence`. Plan Issues, GitHub approvals and Draft PRs need a GitHub App; see [GitHub App and test repository](docs/runbooks/github-app-setup.md) for creating one and [approval and publication operations](docs/runbooks/approval-and-publication.md) for how it is used.
 
 ### 4. Start the engine
 

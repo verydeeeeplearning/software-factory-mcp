@@ -29,7 +29,7 @@ Status meanings: `PASS (dev)` means the behaviour passed on this Windows develop
 
 ## ACP gateway integration (A01–A08)
 
-Scope: [the ACP integration ADR](../decisions/acp-integration.md) and [runbook](acp-integration.md). The ACP-side registration (T-013) is a draft awaiting approval in the ACP repository, so gateway, ToolGate and Telegram scenarios cannot run yet.
+Scope: [the ACP integration ADR](../decisions/acp-integration.md) and [runbook](acp-integration.md). The ACP-side registration (T-013) is a draft awaiting approval in the ACP repository, so gateway, ToolGate and Discord scenarios cannot run yet. The chat interface is Discord for several users ([council decision](../acp/council/2026-10-03_discord-multiuser/decision-packet.json)); stage 1 exposes only the three read tools.
 
 | ID | Scenario | Status | Evidence |
 |---|---|---|---|
@@ -39,7 +39,7 @@ Scope: [the ACP integration ADR](../decisions/acp-integration.md) and [runbook](
 | A04 | Add a repository without restarting the engine | PASS (dev) | `opsctl register` then `opsctl reload` on a running development engine added `second-app`; invalid files and removal of projects with open Jobs refused (`test_projects_reload`). |
 | A05 | Bridge launchd install, idempotent rerun, changed-file preservation, uninstall without a Hermes profile | PASS (tests) | `test_install` `BridgeInstallTests`; launchd paths are POSIX-only, so the real install runs on the Mac. |
 | A06 | ACP gateway reaches the bridge from the Colima VM; ToolGate records each call | BLOCKED | Needs T-013 in ACP and the measured VM-to-host address on the Mac mini. |
-| A07 | Operator-only Telegram through Hermes; other Telegram users get no response | BLOCKED | Needs T-013, ADR-0016 and the operator's decision on the council H exception. |
+| A07 | Discord DM from a linked person reaches only the read tools; unlinked users get only a linking prompt; `factory_plan` is refused by both ToolGate and the engine (`operate_principals` excludes `acp-gateway`) | BLOCKED | Needs T-013 (Discord connector, account linking) in ACP and ADR-0016. |
 | A08 | `factory_start` answers within 5 seconds through the gateway | BLOCKED | Measured on the Mac after A06. Locally, plan and start enqueue and return immediately. |
 
 ## Gates
@@ -50,4 +50,4 @@ G0 (accounts and compatibility) is partial: the Hermes and Claude routes work lo
 
 1. Install with `opsctl install` as described in [install, upgrade and uninstall](install-upgrade-uninstall.md), using a dedicated non-root engine user and a separate Hermes user.
 2. Repeat `scripts/accept_upgrade.py` and `scripts/accept_live_coding.py` on the Mac, then run S12/S13 by attempting the forbidden reads and writes from the worker and Hermes accounts.
-3. Register the test repository and GitHub App, then run S04, S07 and S19 against the real remote and record PR and check-run URLs here.
+3. Create the GitHub App and register the test repository [factory-sandbox](https://github.com/verydeeeeplearning/factory-sandbox) as described in [GitHub App and test repository](github-app-setup.md), then run S04, S07 and S19 against the real remote and record PR and check-run URLs here.
