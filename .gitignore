@@ -11,3 +11,4 @@ acceptance-local/
 .env
 *.pem
 *.key
+.omc/

@@ -2,7 +2,7 @@
 
 Hermes MCP tools backed by a durable development automation engine.
 
-The approved implementation plan is in [.omx/plans/software-factory-mcp-implementation-plan-v0.1.md](.omx/plans/software-factory-mcp-implementation-plan-v0.1.md).
+The approved implementation plan is in [.omx/plans/software-factory-mcp-implementation-plan-v0.1.md](.omx/plans/software-factory-mcp-implementation-plan-v0.1.md). AI agents working in this repository start from [AGENTS.md](AGENTS.md).
 
 ## Current implementation
 
@@ -37,7 +37,7 @@ Requirements: Python 3.12, [uv](https://docs.astral.sh/uv/), Git, and the worker
 uv tool install git+https://github.com/verydeeeeplearning/software-factory-mcp.git
 ```
 
-This installs three commands: `opsctl` (operator CLI), `factory-engine` (the durable engine) and `factory-mcp` (the stdio MCP adapter). The repository is private, so the installing machine's Git needs read access. Upgrade later with `uv tool upgrade software-factory-mcp`, after reading [upgrade operations](docs/runbooks/install-upgrade-uninstall.md).
+This installs four commands: `opsctl` (operator CLI), `factory-engine` (the durable engine), `factory-mcp` (the stdio MCP adapter) and `factory-bridge` (the HTTP bridge used behind the ACP gateway, see step 5). The repository is private, so the installing machine's Git needs read access. Upgrade later with `uv tool upgrade software-factory-mcp`, after reading [upgrade operations](docs/runbooks/install-upgrade-uninstall.md).
 
 ### 2. Create the engine settings
 

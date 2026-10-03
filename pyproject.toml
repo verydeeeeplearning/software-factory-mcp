@@ -26,5 +26,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/opsctl"]
 
+[tool.hatch.build.targets.sdist]
+# Repository cleanup review area; never part of a source distribution.
+exclude = ["/_DELETE_REVIEW"]
+
 [tool.uv]
 package = true
